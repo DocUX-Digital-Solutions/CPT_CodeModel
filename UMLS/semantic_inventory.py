@@ -2,6 +2,7 @@
 
 import csv
 import pickle
+import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Iterable
 
 INITIAL_SABS = frozenset({"CPT", "MEDCIN", "SNOMEDCT_US"})
 TAXONOMY_INDEX_FILE = "directed_taxonomy_v1.pkl"
+DIRECT_ASSERTION_DB_FILE = "direct_assertions_v1.sqlite"
 PRESENTATION_RELATIONS = frozenset(
     {
         "clinician_form_of",
@@ -256,3 +258,123 @@ def load_taxonomy_index(cache_dir: str | Path) -> DirectedTaxonomyIndex:
     path = Path(cache_dir) / TAXONOMY_INDEX_FILE
     with open(path, "rb") as handle:
         return pickle.load(handle)
+
+
+class DirectAssertionStore:
+    """SQLite-backed normalized direct assertions for fast local inspection."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.connection = sqlite3.connect(self.path)
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def assertions_for_cui(self, cui: str) -> tuple[SemanticAssertion, ...]:
+        rows = self.connection.execute(
+            """
+            SELECT family, predicate, subject, object, source, confidence, relation, relation_attribute
+            FROM assertion
+            WHERE subject = ? OR object = ?
+            ORDER BY family, predicate, subject, object, source
+            """,
+            (cui, cui),
+        )
+        return tuple(
+            SemanticAssertion(
+                family=family,
+                predicate=predicate,
+                subject=subject,
+                object=object,
+                source=source,
+                confidence=confidence,
+                raw=RawAssertion(
+                    subject=subject,
+                    relation=relation,
+                    object=object,
+                    relation_attribute=relation_attribute,
+                    source=source,
+                ),
+            )
+            for (
+                family,
+                predicate,
+                subject,
+                object,
+                source,
+                confidence,
+                relation,
+                relation_attribute,
+            ) in rows
+        )
+
+
+def build_direct_assertion_store(
+    mrrel_path: str | Path,
+    valid_cuis: Iterable[str],
+    cache_dir: str | Path,
+    sources: Iterable[str] = INITIAL_SABS,
+) -> tuple[DirectAssertionStore, int]:
+    """Build a queryable sidecar for normalized non-taxonomic assertions."""
+    valid_cuis = frozenset(valid_cuis)
+    path = Path(cache_dir) / DIRECT_ASSERTION_DB_FILE
+    if path.exists():
+        path.unlink()
+    store = DirectAssertionStore(path)
+    connection = store.connection
+    connection.executescript(
+        """
+        CREATE TABLE assertion (
+            family TEXT NOT NULL,
+            predicate TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            object TEXT NOT NULL,
+            source TEXT NOT NULL,
+            confidence TEXT NOT NULL,
+            relation TEXT NOT NULL,
+            relation_attribute TEXT NOT NULL,
+            UNIQUE (family, predicate, subject, object, source, confidence)
+        );
+        CREATE INDEX assertion_subject_idx ON assertion(subject);
+        CREATE INDEX assertion_object_idx ON assertion(object);
+        """
+    )
+
+    count = 0
+    for raw in iter_direct_assertions(mrrel_path, valid_cuis, sources):
+        for assertion in derive_assertions(raw):
+            if assertion.family == "taxonomy" or (
+                assertion.subject not in valid_cuis
+                and assertion.object not in valid_cuis
+            ):
+                continue
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO assertion (
+                    family, predicate, subject, object, source, confidence, relation, relation_attribute
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    assertion.family,
+                    assertion.predicate,
+                    assertion.subject,
+                    assertion.object,
+                    assertion.source,
+                    assertion.confidence,
+                    raw.relation,
+                    raw.relation_attribute,
+                ),
+            )
+            count += cursor.rowcount
+    connection.commit()
+    return store, count
+
+
+def open_direct_assertion_store(cache_dir: str | Path) -> DirectAssertionStore:
+    path = Path(cache_dir) / DIRECT_ASSERTION_DB_FILE
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Missing direct assertion sidecar: {path}. "
+            "Run with --build-assertion-index first."
+        )
+    return DirectAssertionStore(path)

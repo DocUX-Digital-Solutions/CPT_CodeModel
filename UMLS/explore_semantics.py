@@ -9,10 +9,12 @@ from ml_util.umls.graph_umls import UMLSCache
 from UMLS.semantic_inventory import (
     INITIAL_SABS,
     PRESENTATION_RELATIONS,
+    build_direct_assertion_store,
     build_directed_taxonomy_index,
     derive_assertions,
     iter_direct_assertions,
     load_taxonomy_index,
+    open_direct_assertion_store,
     save_taxonomy_index,
 )
 
@@ -75,18 +77,111 @@ def show_taxonomy(
                     print(f"    ... {remaining} additional contrast candidates")
 
 
+def cpt_cuis(cache: UMLSCache, code: str) -> list[str]:
+    return sorted(cache.code_to_cui.get(code, ()))
+
+
+def show_direct_assertions(
+    cache: UMLSCache, assertion_store, anchor_cuis: list[str]
+) -> None:
+    assertions = {
+        (
+            assertion.family,
+            assertion.predicate,
+            assertion.subject,
+            assertion.object,
+            assertion.source,
+            assertion.confidence,
+        ): assertion
+        for cui in anchor_cuis
+        for assertion in assertion_store.assertions_for_cui(cui)
+    }
+    print("\nDIRECT SEMANTIC ASSERTIONS")
+    if not assertions:
+        print("  No normalized direct assertions.")
+        return
+    for family in sorted({assertion.family for assertion in assertions.values()}):
+        print(f"\n{family.upper()}")
+        for assertion in sorted(
+            (value for value in assertions.values() if value.family == family),
+            key=lambda value: (
+                value.predicate,
+                value.subject,
+                value.object,
+                value.source,
+                value.confidence,
+            ),
+        ):
+            print(
+                f"  [{assertion.confidence}; {assertion.source}] "
+                f"{assertion.predicate}: {describe(cache, assertion.subject)} -> "
+                f"{describe(cache, assertion.object)}"
+            )
+
+
+def show_role_comparison(
+    cache: UMLSCache,
+    assertion_store,
+    first_code: str,
+    second_code: str,
+) -> None:
+    first_cuis = cpt_cuis(cache, first_code)
+    second_cuis = cpt_cuis(cache, second_code)
+    if not first_cuis or not second_cuis:
+        missing = [
+            code
+            for code, cuis in ((first_code, first_cuis), (second_code, second_cuis))
+            if not cuis
+        ]
+        print(f"No cache CUI for CPT {', '.join(missing)}.")
+        return
+
+    def roles(cuis: list[str]) -> dict[tuple[str, str], list]:
+        grouped = defaultdict(list)
+        for cui in cuis:
+            for assertion in assertion_store.assertions_for_cui(cui):
+                if assertion.family == "procedure_role" and assertion.subject == cui:
+                    grouped[(assertion.predicate, assertion.object)].append(assertion)
+        return grouped
+
+    first = roles(first_cuis)
+    second = roles(second_cuis)
+    keys_first, keys_second = set(first), set(second)
+    print(f"\nPROCEDURE_ROLE COMPARISON: {first_code} vs {second_code}")
+    for title, keys in (
+        ("SHARED", keys_first & keys_second),
+        (f"ONLY-FIRST ({first_code})", keys_first - keys_second),
+        (f"ONLY-SECOND ({second_code})", keys_second - keys_first),
+    ):
+        print(f"\n{title}")
+        if not keys:
+            print("  None.")
+            continue
+        for predicate, object_cui in sorted(keys):
+            evidence = first.get((predicate, object_cui), []) + second.get(
+                (predicate, object_cui), []
+            )
+            provenance = sorted({(item.source, item.confidence) for item in evidence})
+            provenance_text = ", ".join(
+                f"{source}; {confidence}" for source, confidence in provenance
+            )
+            print(f"  {predicate}: {describe(cache, object_cui)} [{provenance_text}]")
+
+
 def interactive_loop(
     cache: UMLSCache,
     taxonomy_index,
+    assertion_store,
     *,
     max_depth: int,
     max_paths: int,
     max_siblings: int,
 ) -> None:
-    """Query the already-loaded taxonomy index without rescanning MRREL."""
+    """Query the already-loaded indexes without rescanning MRREL."""
     print(
-        "Interactive taxonomy explorer. Enter a CPT code, or use "
-        "'depth N', 'paths N', 'siblings N', 'help', or 'quit'."
+        "Interactive semantic explorer. Enter a CPT code, or use "
+        "'compare CPT_A CPT_B', 'depth N', 'paths N', 'siblings N', "
+        "'help', or 'quit'."
     )
     while True:
         try:
@@ -102,12 +197,15 @@ def interactive_loop(
             return
         if command.lower() == "help":
             print(
-                "Enter a CPT code. Commands: depth N, paths N, siblings N, "
-                "cui C1234567, quit."
+                "Enter a CPT code. Commands: compare CPT_A CPT_B, depth N, "
+                "paths N, siblings N, cui C1234567, quit."
             )
             continue
 
         parts = command.split()
+        if len(parts) == 3 and parts[0].lower() == "compare":
+            show_role_comparison(cache, assertion_store, parts[1], parts[2])
+            continue
         if len(parts) == 2 and parts[0].lower() in {"depth", "paths", "siblings"}:
             try:
                 value = int(parts[1])
@@ -136,6 +234,7 @@ def interactive_loop(
         print("ANCHORS")
         for cui in anchor_cuis:
             print(f"  {describe(cache, cui)}")
+        show_direct_assertions(cache, assertion_store, anchor_cuis)
         show_taxonomy(
             cache,
             taxonomy_index,
@@ -174,6 +273,12 @@ def main() -> None:
         action="store_true",
         help="Build the directed taxonomy sidecar before exploring.",
     )
+    parser.add_argument(
+        "--build_assertion_index",
+        "--build-assertion-index",
+        action="store_true",
+        help="Build the normalized direct assertion sidecar before exploring.",
+    )
     parser.add_argument("--ancestors", action="store_true")
     parser.add_argument("--siblings", action="store_true")
     parser.add_argument("--max_depth", "--max-depth", type=int, default=6)
@@ -182,7 +287,7 @@ def main() -> None:
     parser.add_argument(
         "--interactive",
         action="store_true",
-        help="Keep the cache and taxonomy index loaded for repeated CPT queries.",
+        help="Keep the cache and semantic indexes loaded for repeated CPT queries.",
     )
     args = parser.parse_args()
 
@@ -203,10 +308,29 @@ def main() -> None:
     elif args.ancestors or args.siblings or args.interactive:
         taxonomy_index = load_taxonomy_index(args.umls_cache_dir)
 
+    assertion_store = None
+    if args.build_assertion_index:
+        assertion_store, assertion_count = build_direct_assertion_store(
+            args.mrrel_path,
+            cache.graph_holder._node_names.member_list,
+            args.umls_cache_dir,
+            sources,
+        )
+        print(
+            f"Built direct assertion index: {assertion_count:,} assertions "
+            f"at {assertion_store.path}"
+        )
+    elif args.interactive:
+        try:
+            assertion_store = open_direct_assertion_store(args.umls_cache_dir)
+        except FileNotFoundError as error:
+            parser.error(str(error))
+
     if args.interactive:
         interactive_loop(
             cache,
             taxonomy_index,
+            assertion_store,
             max_depth=args.max_depth,
             max_paths=args.max_paths,
             max_siblings=args.max_siblings,
@@ -214,6 +338,8 @@ def main() -> None:
         return
     if not args.cpt and not args.cui:
         parser.error("one of --cpt or --cui is required unless --interactive is used")
+    if assertion_store is not None:
+        assertion_store.close()
     anchor_cuis = (
         sorted(cache.code_to_cui.get(args.cpt, ())) if args.cpt else [args.cui]
     )
