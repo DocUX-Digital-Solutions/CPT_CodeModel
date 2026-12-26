@@ -18,7 +18,6 @@ from ml_util.umls.quick_umls import QuickUMLS_Matcher, UMLS_Matcher
 from ml_util.BM25_interface import BM25Index
 from ml_util.modelling.faiss_interface import give_SearchIndexWrapper
 from ml_util.modelling.sentence_transformer_interface import SentenceTransformerHolder, SentenceCrossEncoder
-from ml_util.medspacy_interface import MedSpacyHolder
 from scripts.embed_descriptions import CPT_embeddings
 from src.report_holder import ReportHolder
 
