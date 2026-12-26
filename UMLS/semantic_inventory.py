@@ -1,0 +1,258 @@
+"""Directed, source-qualified semantic assertions mined from MRREL."""
+
+import csv
+import pickle
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+
+INITIAL_SABS = frozenset({"CPT", "MEDCIN", "SNOMEDCT_US"})
+TAXONOMY_INDEX_FILE = "directed_taxonomy_v1.pkl"
+PRESENTATION_RELATIONS = frozenset(
+    {
+        "clinician_form_of",
+        "consumer_friendly_form_of",
+        "has_clinician_form",
+        "has_consumer_friendly_form",
+        "expanded_form_of",
+        "has_expanded_form",
+    }
+)
+
+
+@dataclass(frozen=True)
+class RawAssertion:
+    subject: str
+    relation: str
+    object: str
+    relation_attribute: str
+    source: str
+
+
+@dataclass(frozen=True)
+class SemanticAssertion:
+    family: str
+    predicate: str
+    subject: str
+    object: str
+    source: str
+    confidence: str
+    raw: RawAssertion
+
+
+@dataclass(frozen=True)
+class TaxonomyLink:
+    """One normalized child --is_a--> parent assertion."""
+
+    parent: str
+    source: str
+    confidence: str
+    relation: str
+    relation_attribute: str
+
+
+@dataclass(frozen=True)
+class DirectedTaxonomyIndex:
+    """Persistent directed hierarchy, indexed in both directions."""
+
+    parents_by_child: dict[str, tuple[TaxonomyLink, ...]]
+    children_by_parent: dict[str, tuple[str, ...]]
+
+    def parents(self, cui: str) -> tuple[TaxonomyLink, ...]:
+        return self.parents_by_child.get(cui, ())
+
+    def children(self, cui: str) -> tuple[str, ...]:
+        return self.children_by_parent.get(cui, ())
+
+    def ancestor_paths(
+        self,
+        cui: str,
+        max_depth: int,
+        max_paths: int = 50,
+    ) -> tuple[tuple[TaxonomyLink, ...], ...]:
+        """Return cycle-safe, source-qualified paths from a CUI to ancestors."""
+        completed = []
+        frontier = [(cui, (), frozenset({cui}))]
+        while frontier and len(completed) < max_paths:
+            current, path, seen = frontier.pop(0)
+            parents = self.parents(current)
+            if not parents or len(path) >= max_depth:
+                if path:
+                    completed.append(path)
+                continue
+            for link in parents:
+                if link.parent in seen:
+                    continue
+                frontier.append((link.parent, path + (link,), seen | {link.parent}))
+        return tuple(completed)
+
+
+def iter_direct_assertions(
+    mrrel_path: str | Path,
+    anchor_cuis: Iterable[str],
+    sources: Iterable[str] = INITIAL_SABS,
+) -> Iterable[RawAssertion]:
+    """Yield source-filtered MRREL assertions touching an anchor CUI."""
+    anchor_cuis = frozenset(anchor_cuis)
+    sources = frozenset(sources)
+    with open(mrrel_path, encoding="utf-8") as handle:
+        for row in csv.reader(handle, delimiter="|"):
+            subject, relation, object, relation_attribute, source = (
+                row[0],
+                row[3],
+                row[4],
+                row[7],
+                row[10],
+            )
+            if source in sources and (subject in anchor_cuis or object in anchor_cuis):
+                yield RawAssertion(
+                    subject=subject,
+                    relation=relation,
+                    object=object,
+                    relation_attribute=relation_attribute,
+                    source=source,
+                )
+
+
+def _source_confidence(source: str) -> str:
+    if source in {"CPT", "SNOMEDCT_US"}:
+        return "high"
+    if source == "MEDCIN":
+        return "provisional"
+    return "unreviewed"
+
+
+def derive_assertions(raw: RawAssertion) -> tuple[SemanticAssertion, ...]:
+    """Normalize only relationships whose direction and interpretation are explicit.
+
+    Unrecognized assertions stay available in the raw inventory; they are not
+    silently treated as semantic evidence.
+    """
+    confidence = _source_confidence(raw.source)
+
+    def derived(family: str, predicate: str, subject: str, object: str):
+        return SemanticAssertion(
+            family=family,
+            predicate=predicate,
+            subject=subject,
+            object=object,
+            source=raw.source,
+            confidence=confidence,
+            raw=raw,
+        )
+
+    # CHD:isa and PAR:inverse_isa are reciprocal encodings. Both normalize to
+    # child --is_a--> parent, but their subject/object orientation differs.
+    if raw.relation == "CHD" and raw.relation_attribute == "isa":
+        return (derived("taxonomy", "is_a", raw.object, raw.subject),)
+    if raw.relation == "PAR" and raw.relation_attribute == "inverse_isa":
+        return (derived("taxonomy", "is_a", raw.subject, raw.object),)
+
+    # These inverse pairs normalize to procedure -> attribute.
+    role_pairs = {
+        "procedure_site_of": ("has_procedure_site", False),
+        "has_procedure_site": ("has_procedure_site", True),
+        "method_of": ("has_method", False),
+        "has_method": ("has_method", True),
+        "procedure_device_of": ("has_procedure_device", False),
+        "has_procedure_device": ("has_procedure_device", True),
+    }
+    role = role_pairs.get(raw.relation_attribute)
+    if raw.relation == "RO" and role:
+        predicate, reverse = role
+        subject, object = (
+            (raw.object, raw.subject) if reverse else (raw.subject, raw.object)
+        )
+        return (derived("procedure_role", predicate, subject, object),)
+
+    if raw.relation == "RO" and raw.relation_attribute == "method_of_possibly_included":
+        return (
+            derived("procedure_role", "possibly_has_method", raw.subject, raw.object),
+        )
+    if (
+        raw.relation == "RO"
+        and raw.relation_attribute == "has_possibly_included_method"
+    ):
+        return (
+            derived("procedure_role", "possibly_has_method", raw.object, raw.subject),
+        )
+
+    if raw.relation == "RO" and raw.relation_attribute == "do_not_code_with":
+        subject, object = sorted((raw.subject, raw.object))
+        return (derived("billing_constraint", "cannot_bill_with", subject, object),)
+
+    if raw.relation_attribute in PRESENTATION_RELATIONS:
+        subject, object = sorted((raw.subject, raw.object))
+        if subject == object:
+            # CUI-level self-links cannot distinguish presentation variants.
+            # Atom-level text handling can recover those variants later.
+            return ()
+        return (derived("presentation", "presentation_variant", subject, object),)
+
+    return ()
+
+
+def build_directed_taxonomy_index(
+    mrrel_path: str | Path,
+    valid_cuis: Iterable[str],
+    sources: Iterable[str] = INITIAL_SABS,
+) -> DirectedTaxonomyIndex:
+    """Build a normalized hierarchy from directional MRREL assertions."""
+    valid_cuis = frozenset(valid_cuis)
+    parent_links = defaultdict(dict)
+
+    for raw in iter_direct_assertions(mrrel_path, valid_cuis, sources):
+        for assertion in derive_assertions(raw):
+            if (
+                assertion.family != "taxonomy"
+                or assertion.subject not in valid_cuis
+                or assertion.object not in valid_cuis
+            ):
+                continue
+            link = TaxonomyLink(
+                parent=assertion.object,
+                source=assertion.source,
+                confidence=assertion.confidence,
+                relation=raw.relation,
+                relation_attribute=raw.relation_attribute,
+            )
+            parent_links[assertion.subject][(link.parent, link.source)] = link
+
+    parents_by_child = {
+        child: tuple(
+            sorted(
+                links.values(),
+                key=lambda link: (link.parent, link.source, link.relation),
+            )
+        )
+        for child, links in parent_links.items()
+    }
+    children_by_parent = defaultdict(set)
+    for child, links in parents_by_child.items():
+        for link in links:
+            children_by_parent[link.parent].add(child)
+    return DirectedTaxonomyIndex(
+        parents_by_child=parents_by_child,
+        children_by_parent={
+            parent: tuple(sorted(children))
+            for parent, children in children_by_parent.items()
+        },
+    )
+
+
+def save_taxonomy_index(
+    index: DirectedTaxonomyIndex,
+    cache_dir: str | Path,
+) -> Path:
+    path = Path(cache_dir) / TAXONOMY_INDEX_FILE
+    with open(path, "wb") as handle:
+        pickle.dump(index, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    return path
+
+
+def load_taxonomy_index(cache_dir: str | Path) -> DirectedTaxonomyIndex:
+    path = Path(cache_dir) / TAXONOMY_INDEX_FILE
+    with open(path, "rb") as handle:
+        return pickle.load(handle)
