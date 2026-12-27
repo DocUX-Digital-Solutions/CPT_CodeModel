@@ -429,7 +429,7 @@ def show_role_comparison(
                 ):
                     continue
                 for assertion in rows:
-                    print(f"    {code}: {_format_raw_role_assertion(assertion)}")
+                    print(f"    {code}: {_format_raw_role_assertion(cache, assertion)}")
 
     unmatched_ids = {}
     unmatched_rows = []
@@ -541,10 +541,11 @@ def show_role_comparison(
         predicate, subject, object_cui = identity
         print(
             f"  {assertion_id} ({code}; normalized {predicate}: "
-            f"{subject} -> {object_cui}; {cross_reference})"
+            f"{describe(cache, subject)} -> {describe(cache, object_cui)}; "
+            f"{cross_reference})"
         )
         for assertion in assertions:
-            print(f"    {_format_raw_role_assertion(assertion)}")
+            print(f"    {_format_raw_role_assertion(cache, assertion)}")
 
     print(
         "\nDERIVED ROLE RELATIONSHIPS "
@@ -589,9 +590,12 @@ def show_role_comparison(
         print("  None.")
     for assertion_id, code, identity, assertions in unresolved:
         predicate, subject, object_cui = identity
-        print(f"  {assertion_id} ({code}; {predicate}: {subject} -> {object_cui})")
+        print(
+            f"  {assertion_id} ({code}; {predicate}: "
+            f"{describe(cache, subject)} -> {describe(cache, object_cui)})"
+        )
         for assertion in assertions:
-            print(f"    {_format_raw_role_assertion(assertion)}")
+            print(f"    {_format_raw_role_assertion(cache, assertion)}")
 
 
 def _role_assertion_identity(assertion) -> tuple:
@@ -602,7 +606,7 @@ def _role_assertion_identity(assertion) -> tuple:
     )
 
 
-def _format_raw_role_assertion(assertion) -> str:
+def _format_raw_role_assertion(cache: UMLSCache, assertion) -> str:
     raw = assertion.raw
     raw_subject, raw_object = raw.subject, raw.object
     if raw.relation_attribute in {
@@ -617,9 +621,10 @@ def _format_raw_role_assertion(assertion) -> str:
     return (
         f"[{assertion.source}; {assertion.confidence}] "
         f"normalized {assertion.predicate}: "
-        f"{assertion.subject} -> {assertion.object}; raw MRREL "
-        f"{raw_subject} --{raw.relation}/{raw.relation_attribute}--> "
-        f"{raw_object} [{raw.source}]"
+        f"{describe(cache, assertion.subject)} -> {describe(cache, assertion.object)}; "
+        f"raw MRREL {describe(cache, raw_subject)} "
+        f"--{raw.relation}/{raw.relation_attribute}--> "
+        f"{describe(cache, raw_object)} [{raw.source}]"
     )
 
 
