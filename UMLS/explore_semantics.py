@@ -9,12 +9,15 @@ from ml_util.umls.graph_umls import UMLSCache
 from UMLS.semantic_inventory import (
     INITIAL_SABS,
     PRESENTATION_RELATIONS,
+    RawAssertion,
     build_direct_assertion_store,
     build_directed_taxonomy_index,
+    build_raw_relation_audit_store,
     derive_assertions,
     iter_direct_assertions,
     load_taxonomy_index,
     open_direct_assertion_store,
+    open_raw_relation_audit_store,
     save_taxonomy_index,
 )
 
@@ -147,6 +150,154 @@ def show_direct_assertions(
                 f"{assertion.predicate}: {describe(cache, assertion.subject)} -> "
                 f"{describe(cache, assertion.object)}"
             )
+
+
+def _raw_relation_fields(row) -> tuple[str, ...]:
+    """Return the nine selected MRREL fields for either tuple or record APIs."""
+    if isinstance(row, tuple):
+        return row
+    return (
+        row.cui1,
+        row.rel,
+        row.cui2,
+        row.rela,
+        row.sab,
+        row.rui,
+        row.srui,
+        row.sl,
+        row.suppress,
+    )
+
+
+def _format_raw_relation(cache: UMLSCache, fields: tuple[str, ...]) -> str:
+    (
+        subject,
+        relation,
+        object_cui,
+        rela,
+        source,
+        rui,
+        srui,
+        relation_source,
+        suppress,
+    ) = fields
+    return (
+        f"{describe(cache, subject)} --{relation}/{rela or '(blank)'}--> "
+        f"{describe(cache, object_cui)} "
+        f"[SAB={source}; RUI={rui or '—'}; SRUI={srui or '—'}; "
+        f"SL={relation_source or '—'}; SUPPRESS={suppress or '—'}]"
+    )
+
+
+def show_raw_relation_audit(
+    cache: UMLSCache,
+    audit_store,
+    first_code: str,
+    second_code: str,
+) -> None:
+    """Show every indexed raw relationship touching either CPT's CUIs."""
+    first_cuis = cpt_cuis(cache, first_code)
+    second_cuis = cpt_cuis(cache, second_code)
+    missing = [
+        code
+        for code, cuis in ((first_code, first_cuis), (second_code, second_cuis))
+        if not cuis
+    ]
+    print(f"\nRAW RELATION AUDIT: {first_code} vs {second_code}")
+    if missing:
+        print(f"  No cache CUI for CPT {', '.join(missing)}.")
+        return
+
+    rows = {
+        _raw_relation_fields(row)
+        for cui in sorted(set(first_cuis) | set(second_cuis))
+        for row in audit_store.relations_for_cui(cui)
+    }
+    primary_title = (
+        "PRIMARY POLICY-NORMALIZED RELATIONSHIPS (non-MTH; derive_assertions policy)"
+    )
+    primary_assertions = {}
+    groups = {
+        "MTH RB/RN — SECONDARY BROADER/NARROWER RAW EVIDENCE "
+        "(not primary; not normalized)": [],
+        "MTH RO WITH BLANK RELA — UNTYPED RELATEDNESS, RAW-ONLY "
+        "(not primary; not normalized)": [],
+        "OTHER RAW / UNINTERPRETED RELATIONSHIPS": [],
+    }
+    for fields in sorted(rows):
+        subject, relation, object_cui, rela, source, *_metadata = fields
+        raw = RawAssertion(subject, relation, object_cui, rela, source)
+        if source.upper() == "MTH" and relation.upper() in {"RB", "RN"}:
+            groups[
+                "MTH RB/RN — SECONDARY BROADER/NARROWER RAW EVIDENCE "
+                "(not primary; not normalized)"
+            ].append((fields, ()))
+        elif source.upper() == "MTH" and relation.upper() == "RO" and not rela.strip():
+            groups[
+                "MTH RO WITH BLANK RELA — UNTYPED RELATEDNESS, RAW-ONLY "
+                "(not primary; not normalized)"
+            ].append((fields, ()))
+        elif source.upper() != "MTH" and (normalized := derive_assertions(raw)):
+            for assertion in normalized:
+                key = (
+                    assertion.family,
+                    assertion.predicate,
+                    assertion.subject,
+                    assertion.object,
+                    assertion.source,
+                    assertion.confidence,
+                )
+                if key not in primary_assertions:
+                    primary_assertions[key] = (assertion, set())
+                primary_assertions[key][1].add(fields)
+        else:
+            groups["OTHER RAW / UNINTERPRETED RELATIONSHIPS"].append((fields, ()))
+
+    print(f"\n{primary_title}")
+    if not primary_assertions:
+        print("  None.")
+    for key in sorted(primary_assertions):
+        assertion, provenance_rows = primary_assertions[key]
+        print(
+            f"  normalized {assertion.family}/{assertion.predicate}: "
+            f"{describe(cache, assertion.subject)} -> "
+            f"{describe(cache, assertion.object)} "
+            f"[{assertion.source}; {assertion.confidence}]"
+        )
+        for fields in sorted(provenance_rows):
+            print(f"    {_format_raw_relation(cache, fields)}")
+
+    for title, entries in groups.items():
+        print(f"\n{title}")
+        if not entries:
+            print("  None.")
+            continue
+        for fields, normalized in entries:
+            print(f"  {_format_raw_relation(cache, fields)}")
+            for assertion in normalized:
+                print(
+                    f"    normalized {assertion.family}/{assertion.predicate}: "
+                    f"{describe(cache, assertion.subject)} -> "
+                    f"{describe(cache, assertion.object)} "
+                    f"[{assertion.confidence}]"
+                )
+
+
+def show_relation_inventory(audit_store) -> None:
+    print("\nRAW MRREL RELATION INVENTORY (REL / RELA / SAB)")
+    inventory = audit_store.relation_inventory()
+    if not inventory:
+        print("  No indexed raw relationships.")
+        return
+    for entry in inventory:
+        if isinstance(entry, tuple):
+            relation, relation_attribute, source, count = entry
+        else:
+            relation = entry.rel
+            relation_attribute = entry.rela
+            source = entry.sab
+            count = entry.count
+        print(f"  {relation} / {relation_attribute or '(blank)'} / {source}: {count:,}")
 
 
 def show_taxonomy_comparison(
@@ -672,6 +823,7 @@ def interactive_loop(
     taxonomy_index,
     assertion_store,
     *,
+    audit_store=None,
     max_depth: int,
     max_paths: int,
     max_siblings: int,
@@ -681,6 +833,7 @@ def interactive_loop(
     print(
         "Interactive semantic explorer. Enter a CPT code, or use "
         "'compare CPT_A CPT_B', 'depth N', 'paths N', 'siblings N', "
+        "'audit CPT_A CPT_B', 'inventory', "
         f"'strict on|off', 'help', or 'quit'. Source-consistent chains "
         f"are {'on' if source_consistent_chains else 'off'} (collapsed by default)."
     )
@@ -703,12 +856,27 @@ def interactive_loop(
                 "Enter a CPT code. Commands: compare CPT_A CPT_B, depth N, "
                 f"paths N, siblings N, strict on|off (currently "
                 f"{'on' if source_consistent_chains else 'off'}), "
-                "cui C1234567, quit. Chains are collapsed across vocabularies "
-                "by default."
+                "cui C1234567, audit CPT_A CPT_B, inventory, quit. "
+                "Chains are collapsed across vocabularies by default."
             )
             continue
 
         parts = command.split()
+        if len(parts) == 1 and parts[0].lower() == "inventory":
+            if audit_store is None:
+                print("Raw relation audit sidecar is unavailable.")
+            else:
+                show_relation_inventory(audit_store)
+            continue
+        if len(parts) == 3 and parts[0].lower() == "audit":
+            if audit_store is None:
+                print(
+                    "Raw relation audit sidecar is unavailable; build it with "
+                    "--build-raw-relation-audit-index."
+                )
+            else:
+                show_raw_relation_audit(cache, audit_store, parts[1], parts[2])
+            continue
         if len(parts) == 2 and parts[0].lower() in {"strict", "mixed"}:
             setting = parts[1].lower()
             if setting not in {"on", "off"}:
@@ -815,6 +983,12 @@ def main() -> None:
         action="store_true",
         help="Build the normalized direct assertion sidecar before exploring.",
     )
+    parser.add_argument(
+        "--build-raw-relation-audit-index",
+        "--build_raw_relation_audit_index",
+        action="store_true",
+        help="Build the unfiltered raw MRREL audit sidecar before exploring.",
+    )
     parser.add_argument("--ancestors", action="store_true")
     parser.add_argument("--siblings", action="store_true")
     parser.add_argument("--max_depth", "--max-depth", type=int, default=6)
@@ -874,21 +1048,47 @@ def main() -> None:
         except FileNotFoundError as error:
             parser.error(str(error))
 
-    if args.interactive:
-        interactive_loop(
-            cache,
-            taxonomy_index,
-            assertion_store,
-            max_depth=args.max_depth,
-            max_paths=args.max_paths,
-            max_siblings=args.max_siblings,
-            source_consistent_chains=args.source_consistent_chains,
+    audit_store = None
+    if args.build_raw_relation_audit_index:
+        audit_store, audit_count = build_raw_relation_audit_store(
+            args.mrrel_path,
+            (cui for cuis in cache.code_to_cui.values() for cui in cuis),
+            args.umls_cache_dir,
         )
+        print(
+            f"Built raw relation audit index: {audit_count:,} rows "
+            f"at {audit_store.path}"
+        )
+    elif args.interactive:
+        try:
+            audit_store = open_raw_relation_audit_store(args.umls_cache_dir)
+        except FileNotFoundError as error:
+            print(f"Raw relation audit unavailable: {error}")
+
+    if args.interactive:
+        try:
+            interactive_loop(
+                cache,
+                taxonomy_index,
+                assertion_store,
+                audit_store=audit_store,
+                max_depth=args.max_depth,
+                max_paths=args.max_paths,
+                max_siblings=args.max_siblings,
+                source_consistent_chains=args.source_consistent_chains,
+            )
+        finally:
+            if audit_store is not None:
+                audit_store.close()
+            if assertion_store is not None:
+                assertion_store.close()
         return
     if not args.cpt and not args.cui:
         parser.error("one of --cpt or --cui is required unless --interactive is used")
     if assertion_store is not None:
         assertion_store.close()
+    if audit_store is not None:
+        audit_store.close()
     anchor_cuis = (
         sorted(cache.code_to_cui.get(args.cpt, ())) if args.cpt else [args.cui]
     )

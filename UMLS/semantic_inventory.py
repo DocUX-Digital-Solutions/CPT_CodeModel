@@ -11,7 +11,8 @@ from typing import Iterable
 
 INITIAL_SABS = frozenset({"CPT", "MEDCIN", "SNOMEDCT_US"})
 TAXONOMY_INDEX_FILE = "directed_taxonomy_v1.pkl"
-DIRECT_ASSERTION_DB_FILE = "direct_assertions_v1.sqlite"
+DIRECT_ASSERTION_DB_FILE = "direct_assertions_v2.sqlite"
+RAW_RELATION_AUDIT_DB_FILE = "raw_mrrel_audit_v1.sqlite"
 PRESENTATION_RELATIONS = frozenset(
     {
         "clinician_form_of",
@@ -42,6 +43,61 @@ class SemanticAssertion:
     source: str
     confidence: str
     raw: RawAssertion
+
+
+@dataclass(frozen=True)
+class RelationPolicy:
+    """A reviewed normalization policy for one source relationship encoding."""
+
+    relation: str
+    relation_attribute: str
+    predicate: str
+    reverse: bool
+    modality: str
+    evidence_tier: str = "primary"
+    sources: frozenset[str] = INITIAL_SABS
+
+
+PROCEDURE_ROLE_POLICIES = (
+    RelationPolicy("RO", "procedure_site_of", "has_procedure_site", False, "required"),
+    RelationPolicy("RO", "has_procedure_site", "has_procedure_site", True, "required"),
+    RelationPolicy("RO", "method_of", "has_method", False, "required"),
+    RelationPolicy("RO", "has_method", "has_method", True, "required"),
+    RelationPolicy(
+        "RO", "procedure_device_of", "has_procedure_device", False, "required"
+    ),
+    RelationPolicy(
+        "RO", "has_procedure_device", "has_procedure_device", True, "required"
+    ),
+    RelationPolicy(
+        "RO",
+        "method_of_possibly_included",
+        "possibly_has_method",
+        False,
+        "possible",
+    ),
+    RelationPolicy(
+        "RO",
+        "has_possibly_included_method",
+        "possibly_has_method",
+        True,
+        "possible",
+    ),
+    RelationPolicy(
+        "RO",
+        "procedure_site_of_possibly_included",
+        "possibly_has_procedure_site",
+        False,
+        "possible",
+    ),
+    RelationPolicy(
+        "RO",
+        "has_possibly_included_procedure_site",
+        "possibly_has_procedure_site",
+        True,
+        "possible",
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -258,34 +314,18 @@ def derive_assertions(raw: RawAssertion) -> tuple[SemanticAssertion, ...]:
     if raw.relation == "PAR" and raw.relation_attribute == "inverse_isa":
         return (derived("taxonomy", "is_a", raw.subject, raw.object),)
 
-    # These inverse pairs normalize to procedure -> attribute.
-    role_pairs = {
-        "procedure_site_of": ("has_procedure_site", False),
-        "has_procedure_site": ("has_procedure_site", True),
-        "method_of": ("has_method", False),
-        "has_method": ("has_method", True),
-        "procedure_device_of": ("has_procedure_device", False),
-        "has_procedure_device": ("has_procedure_device", True),
-    }
-    role = role_pairs.get(raw.relation_attribute)
-    if raw.relation == "RO" and role:
-        predicate, reverse = role
-        subject, object = (
-            (raw.object, raw.subject) if reverse else (raw.subject, raw.object)
-        )
-        return (derived("procedure_role", predicate, subject, object),)
-
-    if raw.relation == "RO" and raw.relation_attribute == "method_of_possibly_included":
-        return (
-            derived("procedure_role", "possibly_has_method", raw.subject, raw.object),
-        )
-    if (
-        raw.relation == "RO"
-        and raw.relation_attribute == "has_possibly_included_method"
-    ):
-        return (
-            derived("procedure_role", "possibly_has_method", raw.object, raw.subject),
-        )
+    for policy in PROCEDURE_ROLE_POLICIES:
+        if (
+            raw.source in policy.sources
+            and raw.relation == policy.relation
+            and raw.relation_attribute == policy.relation_attribute
+        ):
+            subject, object = (
+                (raw.object, raw.subject)
+                if policy.reverse
+                else (raw.subject, raw.object)
+            )
+            return (derived("procedure_role", policy.predicate, subject, object),)
 
     if raw.relation == "RO" and raw.relation_attribute == "do_not_code_with":
         subject, object = sorted((raw.subject, raw.object))
@@ -413,6 +453,165 @@ class DirectAssertionStore:
                 relation_attribute,
             ) in rows
         )
+
+
+@dataclass(frozen=True)
+class RawRelationRecord:
+    """Selected, unnormalized fields from one MRREL row."""
+
+    cui1: str
+    rel: str
+    cui2: str
+    rela: str
+    sab: str
+    rui: str
+    srui: str
+    sl: str
+    suppress: str
+
+
+@dataclass(frozen=True)
+class RelationInventoryEntry:
+    """Count of a raw REL/RELA/SAB combination in an audit sidecar."""
+
+    rel: str
+    rela: str
+    sab: str
+    count: int
+
+
+class RawRelationAuditStore:
+    """SQLite-backed, unfiltered MRREL rows touching the supplied anchors."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.connection = sqlite3.connect(self.path)
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def relations_for_cui(self, cui: str) -> tuple[RawRelationRecord, ...]:
+        rows = self.connection.execute(
+            """
+            SELECT cui1, rel, cui2, rela, sab, rui, srui, sl, suppress
+            FROM raw_relation
+            WHERE cui1 = ? OR cui2 = ?
+            ORDER BY rowid
+            """,
+            (cui, cui),
+        )
+        return tuple(
+            RawRelationRecord(
+                cui1=cui1,
+                rel=relation,
+                cui2=cui2,
+                rela=relation_attribute,
+                sab=source,
+                rui=rui,
+                srui=srui,
+                sl=source_of_relationship,
+                suppress=suppress,
+            )
+            for (
+                cui1,
+                relation,
+                cui2,
+                relation_attribute,
+                source,
+                rui,
+                srui,
+                source_of_relationship,
+                suppress,
+            ) in rows
+        )
+
+    def relation_inventory(self) -> tuple[RelationInventoryEntry, ...]:
+        rows = self.connection.execute(
+            """
+            SELECT rel, rela, sab, COUNT(*)
+            FROM raw_relation
+            GROUP BY rel, rela, sab
+            ORDER BY rel, rela, sab
+            """
+        )
+        return tuple(
+            RelationInventoryEntry(
+                rel=relation,
+                rela=relation_attribute,
+                sab=source,
+                count=count,
+            )
+            for relation, relation_attribute, source, count in rows
+        )
+
+
+def build_raw_relation_audit_store(
+    mrrel_path: str | Path,
+    anchor_cuis: Iterable[str],
+    cache_dir: str | Path,
+) -> tuple[RawRelationAuditStore, int]:
+    """Build an audit sidecar from every MRREL row touching an anchor CUI."""
+    anchor_cuis = frozenset(anchor_cuis)
+    path = Path(cache_dir) / RAW_RELATION_AUDIT_DB_FILE
+    if path.exists():
+        path.unlink()
+    store = RawRelationAuditStore(path)
+    connection = store.connection
+    connection.executescript(
+        """
+        CREATE TABLE raw_relation (
+            cui1 TEXT NOT NULL,
+            rel TEXT NOT NULL,
+            cui2 TEXT NOT NULL,
+            rela TEXT NOT NULL,
+            sab TEXT NOT NULL,
+            rui TEXT NOT NULL,
+            srui TEXT NOT NULL,
+            sl TEXT NOT NULL,
+            suppress TEXT NOT NULL
+        );
+        CREATE INDEX raw_relation_cui1_idx ON raw_relation(cui1);
+        CREATE INDEX raw_relation_cui2_idx ON raw_relation(cui2);
+        """
+    )
+
+    count = 0
+    with open(mrrel_path, encoding="utf-8") as handle:
+        for row in csv.reader(handle, delimiter="|"):
+            cui1, relation, cui2 = row[0], row[3], row[4]
+            if cui1 not in anchor_cuis and cui2 not in anchor_cuis:
+                continue
+            connection.execute(
+                """
+                INSERT INTO raw_relation (
+                    cui1, rel, cui2, rela, sab, rui, srui, sl, suppress
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cui1,
+                    relation,
+                    cui2,
+                    row[7],
+                    row[10],
+                    row[8],
+                    row[9],
+                    row[11],
+                    row[14],
+                ),
+            )
+            count += 1
+    connection.commit()
+    return store, count
+
+
+def open_raw_relation_audit_store(cache_dir: str | Path) -> RawRelationAuditStore:
+    path = Path(cache_dir) / RAW_RELATION_AUDIT_DB_FILE
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Missing raw relation audit sidecar: {path}. "
+            "Run with --build-raw-relation-audit first."
+        )
+    return RawRelationAuditStore(path)
 
 
 def build_direct_assertion_store(
