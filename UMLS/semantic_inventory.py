@@ -200,6 +200,55 @@ class DirectedTaxonomyIndex:
             ).items()
         }
 
+    def shortest_ancestor_path(
+        self,
+        cui: str,
+        ancestor: str,
+        max_depth: int,
+        source_consistent_chains: bool = False,
+    ) -> tuple[TaxonomyLink, ...] | None:
+        """Return one minimum-hop path from ``cui`` to ``ancestor``.
+
+        Sources may change between links by default. When
+        ``source_consistent_chains`` is true, every link in the path must come
+        from the same source. Breadth-first traversal makes the returned path
+        minimum length, and visited states keep cycles from being followed
+        indefinitely. ``None`` means no path was found within ``max_depth``;
+        the path from a CUI to itself is the empty tuple.
+        """
+        if cui == ancestor:
+            return ()
+
+        frontier = deque([(cui, (), None)])
+        visited = {(cui, None)} if source_consistent_chains else {cui}
+        while frontier:
+            current, path, chain_source = frontier.popleft()
+            if len(path) >= max_depth:
+                continue
+            for link in self.parents(current):
+                if (
+                    source_consistent_chains
+                    and chain_source is not None
+                    and link.source != chain_source
+                ):
+                    continue
+                next_path = path + (link,)
+                if link.parent == ancestor:
+                    return next_path
+
+                next_source = chain_source or link.source
+                state = (
+                    (link.parent, next_source)
+                    if source_consistent_chains
+                    else link.parent
+                )
+                if state in visited:
+                    continue
+                visited.add(state)
+                frontier.append((link.parent, next_path, next_source))
+
+        return None
+
     def ancestor_paths(
         self,
         cui: str,

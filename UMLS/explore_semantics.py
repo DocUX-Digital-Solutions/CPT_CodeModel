@@ -134,6 +134,74 @@ def cpt_cuis(cache: UMLSCache, code: str) -> list[str]:
     return sorted(cache.code_to_cui.get(code, ()))
 
 
+def _shortest_first_hops(
+    taxonomy_index,
+    cuis: list[str],
+    ancestor: str,
+    distance: int,
+    max_depth: int,
+) -> set[str]:
+    """Return first-hop parents on any shortest path from the closest anchors."""
+    first_hops = set()
+    for cui in cuis:
+        path = taxonomy_index.shortest_ancestor_path(cui, ancestor, max_depth)
+        if path is None or len(path) != distance:
+            continue
+        for link in taxonomy_index.parents(cui):
+            remainder = taxonomy_index.shortest_ancestor_path(
+                link.parent, ancestor, max_depth - 1
+            )
+            if remainder is not None and len(remainder) + 1 == distance:
+                first_hops.add(link.parent)
+    return first_hops
+
+
+def _best_common_ancestor(
+    taxonomy_index,
+    first_cuis: list[str],
+    second_cuis: list[str],
+    first_distances: dict[str, int],
+    second_distances: dict[str, int],
+    max_depth: int,
+):
+    """Prefer the nearest common ancestor whose shortest paths diverge first."""
+    common = sorted(
+        set(first_distances) & set(second_distances),
+        key=lambda ancestor: (
+            max(first_distances[ancestor], second_distances[ancestor]),
+            first_distances[ancestor] + second_distances[ancestor],
+            ancestor,
+        ),
+    )
+    candidates = []
+    for ancestor in common:
+        first_hops = _shortest_first_hops(
+            taxonomy_index,
+            first_cuis,
+            ancestor,
+            first_distances[ancestor],
+            max_depth,
+        )
+        second_hops = _shortest_first_hops(
+            taxonomy_index,
+            second_cuis,
+            ancestor,
+            second_distances[ancestor],
+            max_depth,
+        )
+        candidates.append((ancestor, first_hops, second_hops))
+        if any(
+            first_hop != second_hop
+            for first_hop in first_hops
+            for second_hop in second_hops
+        ):
+            return ancestor, first_hops, second_hops, True
+    if candidates:
+        ancestor, first_hops, second_hops = candidates[0]
+        return ancestor, first_hops, second_hops, False
+    return None
+
+
 def show_direct_assertions(
     cache: UMLSCache, assertion_store, anchor_cuis: list[str]
 ) -> None:
@@ -473,20 +541,27 @@ def show_taxonomy_comparison(
                 ancestor,
             ),
         )[:5]
-        print(
-            f"\nCOLLAPSED CROSS-VOCABULARY NEAREST COMMON ANCESTORS "
-            f"(max depth {max_depth}; up to 5)"
-        )
-        if not nearest:
-            print("  None.")
-        for ancestor in nearest:
-            if compact:
+        if compact:
+            print(
+                f"\nCOLLAPSED CROSS-VOCABULARY NEAREST COMMON ANCESTORS "
+                f"(max depth {max_depth}; up to 5)"
+            )
+            if not nearest:
+                print("  None.")
+            for ancestor in nearest:
                 print(
                     f"  {describe_compact(cache, ancestor)} "
                     f"[{first_code} distance={first_distances[ancestor]}, "
                     f"{second_code} distance={second_distances[ancestor]}]"
                 )
-            else:
+        else:
+            print(
+                f"\nCOLLAPSED CROSS-VOCABULARY NEAREST COMMON ANCESTORS "
+                f"(max depth {max_depth}; up to 5)"
+            )
+            if not nearest:
+                print("  None.")
+            for ancestor in nearest:
                 first_sources = ", ".join(sorted(first_provenance[ancestor]))
                 second_sources = ", ".join(sorted(second_provenance[ancestor]))
                 print(
@@ -545,6 +620,398 @@ def show_taxonomy_comparison(
                     f"[{first_code} distance={first_distances[ancestor]}, "
                     f"{second_code} distance={second_distances[ancestor]}]"
                 )
+
+
+def show_contrast_evidence(
+    cache: UMLSCache,
+    taxonomy_index,
+    assertion_store,
+    audit_store,
+    first_code: str,
+    second_code: str,
+    *,
+    max_depth: int,
+    compact: bool = False,
+) -> None:
+    """Show separated taxonomy, raw, billing, and lexical contrast evidence."""
+    first_cuis = cpt_cuis(cache, first_code)
+    second_cuis = cpt_cuis(cache, second_code)
+    print(f"\nCONTRAST EVIDENCE: {first_code} vs {second_code}")
+
+    # This summary re-presents collapsed taxonomy evidence without repeating
+    # full paths or interpreting what the separate branches mean.
+    print("\nTAXONOMY BRANCH CONTRAST")
+    print(
+        "  Collapsed normalized is_a first-hop evidence only; "
+        "not evidence of exclusivity."
+    )
+    if not first_cuis or not second_cuis:
+        missing = [
+            code
+            for code, cuis in ((first_code, first_cuis), (second_code, second_cuis))
+            if not cuis
+        ]
+        print(f"  No cache CUI for CPT {', '.join(missing)}.")
+    else:
+        roots = set(first_cuis) | set(second_cuis)
+
+        def distances(cuis_group):
+            found = {}
+            for cui in cuis_group:
+                for ancestor, (
+                    distance,
+                    _sources,
+                ) in taxonomy_index.ancestor_distance_provenance(
+                    cui, max_depth
+                ).items():
+                    if ancestor in roots:
+                        continue
+                    if ancestor not in found or distance < found[ancestor]:
+                        found[ancestor] = distance
+            return found
+
+        first_distances = distances(first_cuis)
+        second_distances = distances(second_cuis)
+        best = _best_common_ancestor(
+            taxonomy_index,
+            first_cuis,
+            second_cuis,
+            first_distances,
+            second_distances,
+            max_depth,
+        )
+        if best is None:
+            print("  No collapsed common ancestor found within the depth limit.")
+        else:
+            ancestor, first_hops, second_hops, divergent = best
+            print(
+                f"  Common ancestor: {describe_compact(cache, ancestor)} "
+                f"[{first_code} distance={first_distances[ancestor]}; "
+                f"{second_code} distance={second_distances[ancestor]}]"
+            )
+            for code, hops in ((first_code, first_hops), (second_code, second_hops)):
+                ordered_hops = sorted(hops)
+                shown_hops = ordered_hops[: 1 if compact else 8]
+                parents = (
+                    ", ".join(describe_compact(cache, hop) for hop in shown_hops)
+                    or "none found"
+                )
+                suffix = (
+                    f"; {len(ordered_hops) - len(shown_hops)} additional"
+                    if len(ordered_hops) > len(shown_hops)
+                    else ""
+                )
+                label = (
+                    "shortest-path first parent"
+                    if compact
+                    else "shortest-path first parent(s)"
+                )
+                print(f"    {code} {label}: {parents}{suffix}")
+            if not divergent and len(first_hops | second_hops) == 1:
+                print(
+                    "  shared immediate parent; no first-hop taxonomy branch contrast"
+                )
+            elif not divergent:
+                print("  No differing first-hop taxonomy branch contrast found.")
+
+    print("\nSECONDARY HIERARCHY CONTRAST")
+    print("  Secondary/raw MTH RB/RN rows; not normalized or primary taxonomy.")
+    if audit_store is None:
+        print("  Audit sidecar unavailable.")
+    elif not first_cuis or not second_cuis:
+        print("  Cannot compare rows because a CPT code has no cache CUI.")
+    else:
+
+        def raw_rows(cuis):
+            return {
+                _raw_relation_fields(row)
+                for cui in cuis
+                for row in audit_store.relations_for_cui(cui)
+                if _raw_relation_fields(row)[4].upper() == "MTH"
+                and _raw_relation_fields(row)[1].upper() in {"RB", "RN"}
+            }
+
+        first_rows, second_rows = raw_rows(first_cuis), raw_rows(second_cuis)
+        retired_omitted = defaultdict(int)
+
+        def has_non_retired_term(cui):
+            terms = [
+                getattr(cache, "cui_to_preferred_term", {}).get(cui, ""),
+                *getattr(cache, "cui_to_terms", {}).get(cui, ()),
+            ]
+            return any(term and "retired" not in term.lower() for term in terms)
+
+        for code, rows in (
+            (first_code, first_rows - second_rows),
+            (second_code, second_rows - first_rows),
+        ):
+            print(f"  {code} differing direct rows:")
+            ordered_rows = sorted(rows)
+            if compact:
+                visible_rows = []
+                for fields in ordered_rows:
+                    subject, _relation, object_cui, *_metadata = fields
+                    if not has_non_retired_term(subject) or not has_non_retired_term(
+                        object_cui
+                    ):
+                        retired_omitted[code] += 1
+                    else:
+                        visible_rows.append(fields)
+                ordered_rows = visible_rows
+            if not ordered_rows:
+                print("    None found.")
+            else:
+                row_limit = 1 if compact else 20
+                for fields in ordered_rows[:row_limit]:
+                    if compact:
+                        subject, relation, object_cui, rela, source, *_metadata = fields
+                        print(
+                            f"    {describe_compact(cache, subject)} "
+                            f"--{relation}/{rela or '(blank)'}--> "
+                            f"{describe_compact(cache, object_cui)} [SAB={source}]"
+                        )
+                    else:
+                        print(f"    {_format_raw_relation(cache, fields)}")
+                if not compact and len(ordered_rows) > row_limit:
+                    print(f"    ... {len(ordered_rows) - row_limit} additional rows")
+            if compact:
+                shown_count = min(len(ordered_rows), 1)
+                print(
+                    f"    {len(ordered_rows) - shown_count} additional visible "
+                    f"row(s); {retired_omitted[code]} retired-only row(s) omitted"
+                )
+        if compact:
+            print("  Summary only; use audit CPT_A CPT_B for full raw evidence.")
+        print("  No mutual-exclusion or absence claim is made.")
+
+    print("\nBILLING-CONSTRAINT CONTRAST")
+    print(
+        "  Operational coding evidence from normalized cannot_bill_with assertions; "
+        "not semantic incompatibility."
+    )
+    if assertion_store is None:
+        print("  Normalized assertion store unavailable.")
+    elif not first_cuis or not second_cuis:
+        print("  Cannot compare assertions because a CPT code has no cache CUI.")
+    else:
+
+        def billing_targets(cuis):
+            targets = defaultdict(set)
+            for cui in cuis:
+                for assertion in assertion_store.assertions_for_cui(cui):
+                    if (
+                        assertion.family != "billing_constraint"
+                        or assertion.predicate != "cannot_bill_with"
+                    ):
+                        continue
+                    target = (
+                        assertion.object
+                        if assertion.subject == cui
+                        else assertion.subject
+                    )
+                    targets[target].add(assertion.source)
+            return targets
+
+        first_targets = billing_targets(first_cuis)
+        second_targets = billing_targets(second_cuis)
+        shared = set(first_targets) & set(second_targets)
+        if shared:
+            print("  Shared targets:")
+            target_limit = 2 if compact else len(shared)
+            for target in sorted(shared)[:target_limit]:
+                sources = ", ".join(
+                    sorted(first_targets[target] | second_targets[target])
+                )
+                print(f"    {describe_compact(cache, target)} [sources={sources}]")
+            if len(shared) > target_limit:
+                print(f"    ... {len(shared) - target_limit} additional shared targets")
+        for code, targets in (
+            (first_code, set(first_targets) - set(second_targets)),
+            (second_code, set(second_targets) - set(first_targets)),
+        ):
+            print(f"  {code}-specific targets:")
+            if not targets:
+                print("    None found.")
+            target_limit = 2 if compact else len(targets)
+            for target in sorted(targets)[:target_limit]:
+                target_map = first_targets if code == first_code else second_targets
+                print(
+                    f"    {describe_compact(cache, target)} "
+                    f"[sources={', '.join(sorted(target_map[target]))}]"
+                )
+            if len(targets) > target_limit:
+                print(f"    ... {len(targets) - target_limit} additional targets")
+        if not first_targets and not second_targets:
+            print("  No normalized cannot_bill_with assertions found.")
+        print("  Missing assertions are not evidence that billing is permitted.")
+
+    print("\nPRESENTATION/DESCRIPTOR CONTRAST")
+    print("  Lexical/presentation evidence only; not a semantic distinction.")
+    if not first_cuis or not second_cuis:
+        print("  Cannot compare descriptors because a CPT code has no cache CUI.")
+    else:
+        for code, cuis in ((first_code, first_cuis), (second_code, second_cuis)):
+            terms = sorted(
+                {
+                    (cui, term)
+                    for cui in cuis
+                    for term in getattr(cache, "cui_to_terms", {}).get(cui, ())
+                    if "retired" not in term.lower()
+                }
+            )
+            print(f"  {code} non-retired source term variants:")
+            if not terms:
+                print("    None indexed.")
+            if compact:
+                preferred = {
+                    (cui, getattr(cache, "cui_to_preferred_term", {}).get(cui))
+                    for cui in cuis
+                }
+                best_term = min(
+                    terms,
+                    key=lambda item: (
+                        item not in preferred,
+                        item[0],
+                        item[1].casefold(),
+                        item[1],
+                    ),
+                    default=None,
+                )
+                if best_term is not None:
+                    cui, term = best_term
+                    print(f"    {describe_compact(cache, cui)} — {term}")
+                if len(terms) > 1:
+                    print(f"    ... {len(terms) - 1} additional term variants")
+                continue
+            term_limit = 8
+            for cui, term in terms[:term_limit]:
+                print(f"    {describe_compact(cache, cui)} — {term}")
+            if len(terms) > term_limit:
+                print(f"    ... {len(terms) - term_limit} additional term variants")
+
+        if assertion_store is None:
+            print(
+                "  Presentation assertions unavailable (normalized assertion store unavailable)."
+            )
+        else:
+
+            def presentation_targets(cuis):
+                targets = defaultdict(set)
+                for cui in cuis:
+                    for assertion in assertion_store.assertions_for_cui(cui):
+                        if assertion.family != "presentation":
+                            continue
+                        target = (
+                            assertion.object
+                            if assertion.subject == cui
+                            else assertion.subject
+                        )
+                        targets[target].add(assertion.source)
+                return targets
+
+            first_variants = presentation_targets(first_cuis)
+            second_variants = presentation_targets(second_cuis)
+            for code, variants in (
+                (first_code, first_variants),
+                (second_code, second_variants),
+            ):
+                print(f"  {code} normalized presentation assertions:")
+                displayed_variants = sorted(variants)
+                if compact:
+                    displayed_variants = [
+                        target
+                        for target in displayed_variants
+                        if "retired" not in describe_compact(cache, target).lower()
+                    ]
+                if not displayed_variants:
+                    print("    None found.")
+                variant_limit = 1 if compact else 8
+                for target in displayed_variants[:variant_limit]:
+                    print(
+                        f"    {describe_compact(cache, target)} "
+                        f"[sources={', '.join(sorted(variants[target]))}]"
+                    )
+                if compact:
+                    additional = len(variants) - min(
+                        len(displayed_variants), variant_limit
+                    )
+                    if additional:
+                        retired_note = (
+                            ", including retired descriptions"
+                            if len(displayed_variants) < len(variants)
+                            else ""
+                        )
+                        print(
+                            f"    ... {additional} additional variant(s){retired_note}"
+                        )
+                elif len(displayed_variants) > variant_limit:
+                    print(
+                        f"    ... {len(displayed_variants) - variant_limit} "
+                        "additional variants"
+                    )
+
+    print("\nOTHER RAW-RELATION CONTRAST")
+    print(
+        "  Unclassified raw MRREL kinds (SAB/REL/RELA); uninterpreted, not normalized."
+    )
+    if audit_store is None:
+        print("  Audit sidecar unavailable.")
+    elif not first_cuis or not second_cuis:
+        print("  Cannot compare raw kinds because a CPT code has no cache CUI.")
+    else:
+
+        def unclassified_kinds(cuis):
+            counts = defaultdict(int)
+            for cui in cuis:
+                for row in audit_store.relations_for_cui(cui):
+                    fields = _raw_relation_fields(row)
+                    subject, relation, object_cui, rela, source, *_metadata = fields
+                    raw = RawAssertion(subject, relation, object_cui, rela, source)
+                    # These classes have their own dashboard sections. Any
+                    # normalized relationship is classified evidence, not an
+                    # "other unclassified" raw kind.
+                    if source.upper() == "MTH" and relation.upper() in {"RB", "RN"}:
+                        continue
+                    if derive_assertions(raw):
+                        continue
+                    if rela in PRESENTATION_RELATIONS:
+                        continue
+                    counts[(source, relation, rela)] += 1
+            return counts
+
+        first_kinds = unclassified_kinds(first_cuis)
+        second_kinds = unclassified_kinds(second_cuis)
+        differing = set(first_kinds) ^ set(second_kinds)
+        if not differing:
+            print("  No differing unclassified raw kinds found.")
+        for code, counts in (
+            (first_code, first_kinds),
+            (second_code, second_kinds),
+        ):
+            code_kinds = sorted(
+                (kind for kind in differing if kind in counts),
+                key=lambda kind: (-counts[kind], kind),
+            )
+            print(f"  {code} differing kinds:")
+            if not code_kinds:
+                print("    None found.")
+            kind_limit = 2 if compact else 8
+            for source, relation, rela in code_kinds[:kind_limit]:
+                print(
+                    f"    {source} / {relation} / {rela or '(blank)'} "
+                    f"[{counts[(source, relation, rela)]} row(s)]"
+                )
+            if len(code_kinds) > kind_limit:
+                if compact:
+                    remaining_rows = sum(
+                        counts[kind] for kind in code_kinds[kind_limit:]
+                    )
+                    print(
+                        f"    ... {len(code_kinds) - kind_limit} additional kinds "
+                        f"({remaining_rows} row(s))"
+                    )
+                else:
+                    print(f"    ... {len(code_kinds) - kind_limit} additional kinds")
 
 
 def show_branch_associated_role_contrast_hypotheses(
@@ -1278,6 +1745,16 @@ def interactive_loop(
                 max_depth=max_depth,
                 compact=True,
             )
+            show_contrast_evidence(
+                cache,
+                taxonomy_index,
+                assertion_store,
+                audit_store,
+                first_code,
+                second_code,
+                max_depth=max_depth,
+                compact=True,
+            )
             show_branch_associated_role_contrast_hypotheses(
                 cache,
                 assertion_store,
@@ -1296,6 +1773,15 @@ def interactive_loop(
                 parts[2],
                 max_depth=max_depth,
                 source_consistent_chains=source_consistent_chains,
+            )
+            show_contrast_evidence(
+                cache,
+                taxonomy_index,
+                assertion_store,
+                audit_store,
+                parts[1],
+                parts[2],
+                max_depth=max_depth,
             )
             show_branch_associated_role_contrast_hypotheses(
                 cache,
