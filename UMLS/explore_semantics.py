@@ -360,8 +360,12 @@ def show_taxonomy_comparison(
 def show_role_comparison(
     cache: UMLSCache,
     assertion_store,
+    taxonomy_index,
     first_code: str,
     second_code: str,
+    *,
+    max_depth: int,
+    source_consistent_chains: bool = False,
 ) -> None:
     first_cuis = cpt_cuis(cache, first_code)
     second_cuis = cpt_cuis(cache, second_code)
@@ -374,36 +378,288 @@ def show_role_comparison(
         print(f"No cache CUI for CPT {', '.join(missing)}.")
         return
 
-    def roles(cuis: list[str]) -> dict[tuple[str, str], list]:
-        grouped = defaultdict(list)
+    def roles(cuis: list[str]) -> dict[tuple[str, str, str], list]:
+        assertions = defaultdict(list)
         for cui in cuis:
             for assertion in assertion_store.assertions_for_cui(cui):
                 if assertion.family == "procedure_role" and assertion.subject == cui:
-                    grouped[(assertion.predicate, assertion.object)].append(assertion)
-        return grouped
+                    assertions[_role_assertion_identity(assertion)].append(assertion)
+        return {
+            identity: sorted(
+                rows,
+                key=lambda item: (
+                    item.source,
+                    item.confidence,
+                    item.raw.relation,
+                    item.raw.relation_attribute,
+                    item.raw.subject,
+                    item.raw.object,
+                ),
+            )
+            for identity, rows in sorted(assertions.items())
+        }
 
     first = roles(first_cuis)
     second = roles(second_cuis)
-    keys_first, keys_second = set(first), set(second)
+    keys_first = {(predicate, object_cui) for predicate, _, object_cui in first}
+    keys_second = {(predicate, object_cui) for predicate, _, object_cui in second}
+    exact_keys = keys_first & keys_second
+    unmatched_first = [
+        identity for identity in first if (identity[0], identity[2]) not in exact_keys
+    ]
+    unmatched_second = [
+        identity for identity in second if (identity[0], identity[2]) not in exact_keys
+    ]
+
     print(f"\nPROCEDURE_ROLE COMPARISON: {first_code} vs {second_code}")
-    for title, keys in (
-        ("SHARED", keys_first & keys_second),
-        (f"ONLY-FIRST ({first_code})", keys_first - keys_second),
-        (f"ONLY-SECOND ({second_code})", keys_second - keys_first),
+    print(
+        "\nRAW EXACT DIRECT MATCHES "
+        "(same normalized predicate and filler CUI; all indexed raw rows shown)"
+    )
+    if not exact_keys:
+        print("  None.")
+    for match_number, (predicate, object_cui) in enumerate(sorted(exact_keys), start=1):
+        match_id = f"E{match_number:03d}"
+        print(f"  {match_id} — {predicate}: {describe(cache, object_cui)}")
+        for code, assertions in ((first_code, first), (second_code, second)):
+            for identity, rows in assertions.items():
+                if (identity[0], identity[2]) != (
+                    predicate,
+                    object_cui,
+                ):
+                    continue
+                for assertion in rows:
+                    print(f"    {code}: {_format_raw_role_assertion(assertion)}")
+
+    unmatched_ids = {}
+    unmatched_rows = []
+    for side, code, assertions in (
+        ("first", first_code, unmatched_first),
+        ("second", second_code, unmatched_second),
     ):
-        print(f"\n{title}")
-        if not keys:
-            print("  None.")
-            continue
-        for predicate, object_cui in sorted(keys):
-            evidence = first.get((predicate, object_cui), []) + second.get(
-                (predicate, object_cui), []
+        for identity in assertions:
+            assertion_id = f"U{len(unmatched_rows) + 1:03d}"
+            unmatched_ids[(side, identity)] = assertion_id
+            unmatched_rows.append(
+                (
+                    assertion_id,
+                    side,
+                    code,
+                    identity,
+                    (first if side == "first" else second)[identity],
+                )
             )
-            provenance = sorted({(item.source, item.confidence) for item in evidence})
-            provenance_text = ", ".join(
-                f"{source}; {confidence}" for source, confidence in provenance
+
+    supported_findings = []
+    derived_pairs = defaultdict(list)
+    finding_ids_by_assertion = defaultdict(set)
+    for first_identity in unmatched_first:
+        first_predicate, _, first_object = first_identity
+        for second_identity in unmatched_second:
+            second_predicate, _, second_object = second_identity
+            if first_predicate != second_predicate or first_object == second_object:
+                continue
+            relationship = _role_filler_ancestry(
+                taxonomy_index,
+                first_object,
+                second_object,
+                max_depth=max_depth,
+                source_consistent_chains=source_consistent_chains,
             )
-            print(f"  {predicate}: {describe(cache, object_cui)} [{provenance_text}]")
+            if relationship is None:
+                relationship = _role_filler_ancestry(
+                    taxonomy_index,
+                    second_object,
+                    first_object,
+                    max_depth=max_depth,
+                    source_consistent_chains=source_consistent_chains,
+                )
+                if relationship is not None:
+                    relationship["descendant"] = second_object
+                    relationship["ancestor"] = first_object
+            else:
+                relationship["descendant"] = first_object
+                relationship["ancestor"] = second_object
+            if relationship is None:
+                continue
+            first_id = unmatched_ids[("first", first_identity)]
+            second_id = unmatched_ids[("second", second_identity)]
+            finding_key = (
+                first_predicate,
+                first_object,
+                second_object,
+                relationship["descendant"],
+                relationship["ancestor"],
+                relationship["distance"],
+                relationship["sources"],
+            )
+            derived_pairs[finding_key].extend((first_id, second_id))
+    for number, (finding_key, references) in enumerate(
+        sorted(derived_pairs.items()), start=1
+    ):
+        (
+            predicate,
+            first_filler,
+            second_filler,
+            descendant,
+            ancestor,
+            distance,
+            sources,
+        ) = finding_key
+        supported_findings.append(
+            (
+                f"D{number:03d}",
+                predicate,
+                first_filler,
+                second_filler,
+                descendant,
+                ancestor,
+                distance,
+                sources,
+                sorted(set(references)),
+            )
+        )
+
+    for finding in supported_findings:
+        finding_id, *_rest, references = finding
+        for reference in references:
+            finding_ids_by_assertion[reference].add(finding_id)
+
+    mode = "strict, source-consistent" if source_consistent_chains else "collapsed"
+    print(
+        "\nRAW UNMATCHED DIRECT ASSERTIONS (not evidence of absence or incompatibility)"
+    )
+    if not unmatched_rows:
+        print("  None.")
+    for assertion_id, _side, code, identity, assertions in unmatched_rows:
+        derived_ids = sorted(finding_ids_by_assertion.get(assertion_id, ()))
+        cross_reference = (
+            f"derived finding(s): {', '.join(derived_ids)}"
+            if derived_ids
+            else "no supported derived counterpart currently found"
+        )
+        predicate, subject, object_cui = identity
+        print(
+            f"  {assertion_id} ({code}; normalized {predicate}: "
+            f"{subject} -> {object_cui}; {cross_reference})"
+        )
+        for assertion in assertions:
+            print(f"    {_format_raw_role_assertion(assertion)}")
+
+    print(
+        "\nDERIVED ROLE RELATIONSHIPS "
+        f"(same predicate; indexed is_a ancestry only; {mode}; max depth {max_depth})"
+    )
+    if not supported_findings:
+        print("  None supported by the directed taxonomy index.")
+    for (
+        finding_id,
+        predicate,
+        first_filler,
+        second_filler,
+        descendant,
+        ancestor,
+        distance,
+        sources,
+        references,
+    ) in supported_findings:
+        print(
+            f"  {finding_id} — {predicate}: {first_code} filler "
+            f"{describe(cache, first_filler)}; {second_code} filler "
+            f"{describe(cache, second_filler)}"
+        )
+        print(
+            f"    Indexed is_a ancestry: {describe(cache, descendant)} is "
+            f"{distance} hop(s) below {describe(cache, ancestor)} "
+            f"[taxonomy source provenance: {', '.join(sources)}]"
+        )
+        print(f"    Direct assertion references: {', '.join(references)}")
+
+    unresolved = [
+        (assertion_id, code, identity, assertions)
+        for assertion_id, _side, code, identity, assertions in unmatched_rows
+        if not finding_ids_by_assertion.get(assertion_id)
+    ]
+    print(
+        "\nUNRESOLVED DIRECT ASSERTIONS "
+        "(no exact or supported derived counterpart is currently found; this may "
+        "reflect either a true semantic difference or incomplete UMLS coverage)"
+    )
+    if not unresolved:
+        print("  None.")
+    for assertion_id, code, identity, assertions in unresolved:
+        predicate, subject, object_cui = identity
+        print(f"  {assertion_id} ({code}; {predicate}: {subject} -> {object_cui})")
+        for assertion in assertions:
+            print(f"    {_format_raw_role_assertion(assertion)}")
+
+
+def _role_assertion_identity(assertion) -> tuple:
+    return (
+        assertion.predicate,
+        assertion.subject,
+        assertion.object,
+    )
+
+
+def _format_raw_role_assertion(assertion) -> str:
+    raw = assertion.raw
+    raw_subject, raw_object = raw.subject, raw.object
+    if raw.relation_attribute in {
+        "has_method",
+        "has_procedure_site",
+        "has_procedure_device",
+        "has_possibly_included_method",
+    }:
+        # The assertion sidecar stores normalized endpoints; restore MRREL's
+        # original direction for inverse role encodings.
+        raw_subject, raw_object = raw_object, raw_subject
+    return (
+        f"[{assertion.source}; {assertion.confidence}] "
+        f"normalized {assertion.predicate}: "
+        f"{assertion.subject} -> {assertion.object}; raw MRREL "
+        f"{raw_subject} --{raw.relation}/{raw.relation_attribute}--> "
+        f"{raw_object} [{raw.source}]"
+    )
+
+
+def _role_filler_ancestry(
+    taxonomy_index,
+    descendant: str,
+    possible_ancestor: str,
+    *,
+    max_depth: int,
+    source_consistent_chains: bool,
+) -> dict | None:
+    """Return indexed is_a distance/provenance if one filler is an ancestor."""
+    if source_consistent_chains:
+        found = {}
+        for link in taxonomy_index.parents(descendant):
+            if link.source not in found:
+                found[link.source] = taxonomy_index.ancestor_distances(
+                    descendant, link.source, max_depth
+                )
+        candidates = [
+            (distances[possible_ancestor], source)
+            for source, distances in found.items()
+            if possible_ancestor in distances
+        ]
+        if not candidates:
+            return None
+        distance = min(item[0] for item in candidates)
+        return {
+            "distance": distance,
+            "sources": tuple(
+                sorted(source for hops, source in candidates if hops == distance)
+            ),
+        }
+
+    ancestry = taxonomy_index.ancestor_distance_provenance(descendant, max_depth)
+    match = ancestry.get(possible_ancestor)
+    if match is None:
+        return None
+    distance, sources = match
+    return {"distance": distance, "sources": tuple(sorted(sources))}
 
 
 def interactive_loop(
@@ -470,7 +726,15 @@ def interactive_loop(
                 max_depth=max_depth,
                 source_consistent_chains=source_consistent_chains,
             )
-            show_role_comparison(cache, assertion_store, parts[1], parts[2])
+            show_role_comparison(
+                cache,
+                assertion_store,
+                taxonomy_index,
+                parts[1],
+                parts[2],
+                max_depth=max_depth,
+                source_consistent_chains=source_consistent_chains,
+            )
             continue
         if len(parts) == 2 and parts[0].lower() in {"depth", "paths", "siblings"}:
             try:
