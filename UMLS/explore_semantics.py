@@ -1314,7 +1314,7 @@ def main() -> None:
     if args.build_taxonomy_index:
         taxonomy_index = build_directed_taxonomy_index(
             args.mrrel_path,
-            cache.graph_holder._node_names.member_list,
+            cache.cui_to_preferred_term.keys(),
             sources,
         )
         index_path = save_taxonomy_index(taxonomy_index, args.umls_cache_dir)
