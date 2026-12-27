@@ -3,7 +3,7 @@
 import csv
 import pickle
 import sqlite3
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -67,6 +67,29 @@ class DirectedTaxonomyIndex:
 
     def children(self, cui: str) -> tuple[str, ...]:
         return self.children_by_parent.get(cui, ())
+
+    def ancestor_distances(
+        self,
+        cui: str,
+        source: str,
+        max_depth: int,
+    ) -> dict[str, int]:
+        """Return minimum ancestor hop distances through one source only."""
+        distances = {}
+        frontier = deque([(cui, 0)])
+        visited = {cui}
+        while frontier:
+            current, depth = frontier.popleft()
+            if depth >= max_depth:
+                continue
+            for link in self.parents(current):
+                if link.source != source or link.parent in visited:
+                    continue
+                visited.add(link.parent)
+                ancestor_depth = depth + 1
+                distances[link.parent] = ancestor_depth
+                frontier.append((link.parent, ancestor_depth))
+        return distances
 
     def ancestor_paths(
         self,

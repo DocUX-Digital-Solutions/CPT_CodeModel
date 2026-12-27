@@ -20,9 +20,14 @@ from UMLS.semantic_inventory import (
 
 
 def describe(cache: UMLSCache, cui: str) -> str:
+    source_identifier = getattr(cache, "source_identifier_for_cui", None)
+    source = (
+        source_identifier(cui)
+        if source_identifier
+        else getattr(cache, "sab_for_cui", {}).get(cui, "UNKNOWN")
+    )
     return (
-        f"{cui} [{cache.source_identifier_for_cui(cui)}] "
-        f"'{cache.cui_to_preferred_term.get(cui, 'NO DESCRIPTION')}'"
+        f"{cui} [{source}] '{cache.cui_to_preferred_term.get(cui, 'NO DESCRIPTION')}'"
     )
 
 
@@ -140,6 +145,108 @@ def show_direct_assertions(
             )
 
 
+def show_taxonomy_comparison(
+    cache: UMLSCache,
+    taxonomy_index,
+    first_code: str,
+    second_code: str,
+    *,
+    max_depth: int,
+) -> None:
+    first_cuis = cpt_cuis(cache, first_code)
+    second_cuis = cpt_cuis(cache, second_code)
+    if not first_cuis or not second_cuis:
+        missing = [
+            code
+            for code, cuis in ((first_code, first_cuis), (second_code, second_cuis))
+            if not cuis
+        ]
+        print(f"No cache CUI for CPT {', '.join(missing)}.")
+        return
+
+    first_parents = defaultdict(set)
+    second_parents = defaultdict(set)
+    for cuis, parent_sets in (
+        (first_cuis, first_parents),
+        (second_cuis, second_parents),
+    ):
+        for cui in cuis:
+            for link in taxonomy_index.parents(cui):
+                parent_sets[link.source].add(link.parent)
+
+    sources = sorted(set(first_parents) | set(second_parents))
+    print(f"\nSOURCE-SPECIFIC TAXONOMY COMPARISON: {first_code} vs {second_code}")
+    if not sources:
+        print("  No indexed direct taxonomy parents for either CPT code.")
+        return
+
+    roots = set(first_cuis) | set(second_cuis)
+    for source in sources:
+        first = first_parents[source]
+        second = second_parents[source]
+        print(f"\nSOURCE: {source}")
+        for title, parents in (
+            ("SHARED DIRECT PARENTS", first & second),
+            (f"ONLY-FIRST ({first_code})", first - second),
+            (f"ONLY-SECOND ({second_code})", second - first),
+        ):
+            print(f"  {title}")
+            if not parents:
+                print("    None.")
+                continue
+            if title.startswith("ONLY-"):
+                print(
+                    "    Distinct direct parents are "
+                    "first_hop_contrast_candidate only; this does not imply "
+                    "mutual exclusivity."
+                )
+                for parent in sorted(parents):
+                    print(
+                        f"    first_hop_contrast_candidate: {describe(cache, parent)}"
+                    )
+            else:
+                for parent in sorted(parents):
+                    print(f"    {describe(cache, parent)}")
+
+        first_distances = {}
+        second_distances = {}
+        for cui in first_cuis:
+            for ancestor, distance in taxonomy_index.ancestor_distances(
+                cui, source, max_depth
+            ).items():
+                if ancestor not in roots:
+                    first_distances[ancestor] = min(
+                        distance, first_distances.get(ancestor, distance)
+                    )
+        for cui in second_cuis:
+            for ancestor, distance in taxonomy_index.ancestor_distances(
+                cui, source, max_depth
+            ).items():
+                if ancestor not in roots:
+                    second_distances[ancestor] = min(
+                        distance, second_distances.get(ancestor, distance)
+                    )
+
+        common_ancestors = set(first_distances) & set(second_distances)
+        nearest = sorted(
+            common_ancestors,
+            key=lambda ancestor: (
+                max(first_distances[ancestor], second_distances[ancestor]),
+                first_distances[ancestor] + second_distances[ancestor],
+                ancestor,
+            ),
+        )[:5]
+        print(f"  NEAREST COMMON ANCESTORS (max depth {max_depth}; up to 5)")
+        if not nearest:
+            print("    None.")
+        for ancestor in nearest:
+            print(
+                f"    {describe(cache, ancestor)} "
+                f"[{first_code} distance={first_distances[ancestor]}, "
+                f"{second_code} distance={second_distances[ancestor]}]"
+            )
+
+
 def show_role_comparison(
     cache: UMLSCache,
     assertion_store,
@@ -242,6 +349,13 @@ def interactive_loop(
             )
             continue
         if len(parts) == 3 and parts[0].lower() == "compare":
+            show_taxonomy_comparison(
+                cache,
+                taxonomy_index,
+                parts[1],
+                parts[2],
+                max_depth=max_depth,
+            )
             show_role_comparison(cache, assertion_store, parts[1], parts[2])
             continue
         if len(parts) == 2 and parts[0].lower() in {"depth", "paths", "siblings"}:
