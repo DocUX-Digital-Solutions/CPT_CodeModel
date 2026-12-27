@@ -91,6 +91,59 @@ class DirectedTaxonomyIndex:
                 frontier.append((link.parent, ancestor_depth))
         return distances
 
+    def ancestor_distance_provenance(
+        self,
+        cui: str,
+        max_depth: int,
+    ) -> dict[str, tuple[int, frozenset[str]]]:
+        """Return minimum ancestor distances across sources and their provenance.
+
+        Traversal is breadth-first, so each CUI is expanded at its minimum
+        distance. Equal-length paths union their edge sources, while the
+        visited-distance map prevents taxonomy cycles from being followed
+        indefinitely.
+        """
+        distances = {cui: 0}
+        sources_by_ancestor: dict[str, set[str]] = {cui: set()}
+        frontier = deque([cui])
+        while frontier:
+            current = frontier.popleft()
+            depth = distances[current]
+            if depth >= max_depth:
+                continue
+            ancestor_depth = depth + 1
+            for link in self.parents(current):
+                previous_depth = distances.get(link.parent)
+                if previous_depth is None or ancestor_depth < previous_depth:
+                    distances[link.parent] = ancestor_depth
+                    sources_by_ancestor[link.parent] = sources_by_ancestor[current] | {
+                        link.source
+                    }
+                    frontier.append(link.parent)
+                elif ancestor_depth == previous_depth:
+                    sources_by_ancestor[link.parent].update(
+                        sources_by_ancestor[current] | {link.source}
+                    )
+
+        return {
+            ancestor: (distance, frozenset(sources_by_ancestor[ancestor]))
+            for ancestor, distance in distances.items()
+            if ancestor != cui
+        }
+
+    def ancestor_distances_across_sources(
+        self,
+        cui: str,
+        max_depth: int,
+    ) -> dict[str, int]:
+        """Return minimum ancestor hop distances using links from any source."""
+        return {
+            ancestor: distance
+            for ancestor, (distance, _) in self.ancestor_distance_provenance(
+                cui, max_depth
+            ).items()
+        }
+
     def ancestor_paths(
         self,
         cui: str,

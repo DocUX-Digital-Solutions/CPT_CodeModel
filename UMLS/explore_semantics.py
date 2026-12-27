@@ -156,6 +156,7 @@ def show_taxonomy_comparison(
     second_code: str,
     *,
     max_depth: int,
+    source_consistent_chains: bool = False,
 ) -> None:
     first_cuis = cpt_cuis(cache, first_code)
     second_cuis = cpt_cuis(cache, second_code)
@@ -168,26 +169,149 @@ def show_taxonomy_comparison(
         print(f"No cache CUI for CPT {', '.join(missing)}.")
         return
 
-    first_parents = defaultdict(set)
-    second_parents = defaultdict(set)
-    for cuis, parent_sets in (
-        (first_cuis, first_parents),
-        (second_cuis, second_parents),
+    roots = set(first_cuis) | set(second_cuis)
+    first_parent_sources = defaultdict(set)
+    second_parent_sources = defaultdict(set)
+    for cuis, parent_sources in (
+        (first_cuis, first_parent_sources),
+        (second_cuis, second_parent_sources),
     ):
         for cui in cuis:
             for link in taxonomy_index.parents(cui):
-                parent_sets[link.source].add(link.parent)
+                parent_sources[link.parent].add(link.source)
 
-    sources = sorted(set(first_parents) | set(second_parents))
-    print(f"\nSOURCE-SPECIFIC TAXONOMY COMPARISON: {first_code} vs {second_code}")
+    first_parents_by_source = defaultdict(set)
+    second_parents_by_source = defaultdict(set)
+    for parent, parent_sources in first_parent_sources.items():
+        for source in parent_sources:
+            first_parents_by_source[source].add(parent)
+    for parent, parent_sources in second_parent_sources.items():
+        for source in parent_sources:
+            second_parents_by_source[source].add(parent)
+
+    sources = sorted(set(first_parents_by_source) | set(second_parents_by_source))
+    print(f"\nTAXONOMY COMPARISON: {first_code} vs {second_code}")
     if not sources:
         print("  No indexed direct taxonomy parents for either CPT code.")
         return
 
-    roots = set(first_cuis) | set(second_cuis)
+    if not source_consistent_chains:
+        print("\nCOLLAPSED CROSS-VOCABULARY DIRECT PARENT COMPARISON")
+        for title, parents in (
+            (
+                "SHARED DIRECT PARENTS (matched by parent CUI, regardless of source)",
+                set(first_parent_sources) & set(second_parent_sources),
+            ),
+            (
+                f"ONLY-FIRST ({first_code})",
+                set(first_parent_sources) - set(second_parent_sources),
+            ),
+            (
+                f"ONLY-SECOND ({second_code})",
+                set(second_parent_sources) - set(first_parent_sources),
+            ),
+        ):
+            print(f"  {title}")
+            if not parents:
+                print("    None.")
+                continue
+            if title.startswith("ONLY-"):
+                print(
+                    "    Distinct direct parents are "
+                    "first_hop_contrast_candidate only; this does not imply "
+                    "mutual exclusivity."
+                )
+            for parent in sorted(parents):
+                first_provenance = ", ".join(sorted(first_parent_sources[parent]))
+                second_provenance = ", ".join(sorted(second_parent_sources[parent]))
+                print(
+                    f"    {describe(cache, parent)} "
+                    f"[{first_code} sources={first_provenance or '—'}; "
+                    f"{second_code} sources={second_provenance or '—'}]"
+                )
+
+    def distances_for(cuis, *, source=None):
+        distances = {}
+        provenance = defaultdict(set)
+        for cui in cuis:
+            if source is None:
+                found = taxonomy_index.ancestor_distance_provenance(cui, max_depth)
+                entries = (
+                    (ancestor, distance, edge_sources)
+                    for ancestor, (distance, edge_sources) in found.items()
+                )
+            else:
+                found = taxonomy_index.ancestor_distances(cui, source, max_depth)
+                entries = (
+                    (ancestor, distance, {source})
+                    for ancestor, distance in found.items()
+                )
+            for ancestor, distance, edge_sources in entries:
+                if ancestor in roots:
+                    continue
+                previous = distances.get(ancestor)
+                if previous is None or distance < previous:
+                    distances[ancestor] = distance
+                    provenance[ancestor] = set(edge_sources)
+                elif distance == previous:
+                    provenance[ancestor].update(edge_sources)
+        return distances, provenance
+
+    if source_consistent_chains:
+        print("\nSOURCE-CONSISTENT NEAREST COMMON ANCESTORS (strict)")
+        for source in sources:
+            first_distances, _ = distances_for(first_cuis, source=source)
+            second_distances, _ = distances_for(second_cuis, source=source)
+            common = set(first_distances) & set(second_distances)
+            nearest = sorted(
+                common,
+                key=lambda ancestor: (
+                    max(first_distances[ancestor], second_distances[ancestor]),
+                    first_distances[ancestor] + second_distances[ancestor],
+                    ancestor,
+                ),
+            )[:5]
+            print(f"  SOURCE: {source}")
+            if not nearest:
+                print("    None.")
+            for ancestor in nearest:
+                print(
+                    f"    {describe(cache, ancestor)} "
+                    f"[{first_code} distance={first_distances[ancestor]}, "
+                    f"{second_code} distance={second_distances[ancestor]}]"
+                )
+    else:
+        first_distances, first_provenance = distances_for(first_cuis)
+        second_distances, second_provenance = distances_for(second_cuis)
+        nearest = sorted(
+            set(first_distances) & set(second_distances),
+            key=lambda ancestor: (
+                max(first_distances[ancestor], second_distances[ancestor]),
+                first_distances[ancestor] + second_distances[ancestor],
+                ancestor,
+            ),
+        )[:5]
+        print(
+            f"\nCOLLAPSED CROSS-VOCABULARY NEAREST COMMON ANCESTORS "
+            f"(max depth {max_depth}; up to 5)"
+        )
+        if not nearest:
+            print("  None.")
+        for ancestor in nearest:
+            first_sources = ", ".join(sorted(first_provenance[ancestor]))
+            second_sources = ", ".join(sorted(second_provenance[ancestor]))
+            print(
+                f"  {describe(cache, ancestor)} "
+                f"[{first_code} distance={first_distances[ancestor]}, "
+                f"sources={first_sources}; {second_code} "
+                f"distance={second_distances[ancestor]}, "
+                f"sources={second_sources}]"
+            )
+
+    print("\nSOURCE-SPECIFIC TAXONOMY COMPARISON AUDIT")
     for source in sources:
-        first = first_parents[source]
-        second = second_parents[source]
+        first = first_parents_by_source[source]
+        second = second_parents_by_source[source]
         print(f"\nSOURCE: {source}")
         for title, parents in (
             ("SHARED DIRECT PARENTS", first & second),
@@ -212,28 +336,10 @@ def show_taxonomy_comparison(
                 for parent in sorted(parents):
                     print(f"    {describe(cache, parent)}")
 
-        first_distances = {}
-        second_distances = {}
-        for cui in first_cuis:
-            for ancestor, distance in taxonomy_index.ancestor_distances(
-                cui, source, max_depth
-            ).items():
-                if ancestor not in roots:
-                    first_distances[ancestor] = min(
-                        distance, first_distances.get(ancestor, distance)
-                    )
-        for cui in second_cuis:
-            for ancestor, distance in taxonomy_index.ancestor_distances(
-                cui, source, max_depth
-            ).items():
-                if ancestor not in roots:
-                    second_distances[ancestor] = min(
-                        distance, second_distances.get(ancestor, distance)
-                    )
-
-        common_ancestors = set(first_distances) & set(second_distances)
+        first_distances, _ = distances_for(first_cuis, source=source)
+        second_distances, _ = distances_for(second_cuis, source=source)
         nearest = sorted(
-            common_ancestors,
+            set(first_distances) & set(second_distances),
             key=lambda ancestor: (
                 max(first_distances[ancestor], second_distances[ancestor]),
                 first_distances[ancestor] + second_distances[ancestor],
@@ -362,6 +468,7 @@ def interactive_loop(
                 parts[1],
                 parts[2],
                 max_depth=max_depth,
+                source_consistent_chains=source_consistent_chains,
             )
             show_role_comparison(cache, assertion_store, parts[1], parts[2])
             continue
