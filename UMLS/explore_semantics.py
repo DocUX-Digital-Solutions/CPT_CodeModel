@@ -36,25 +36,46 @@ def show_taxonomy(
     max_depth: int,
     max_paths: int,
     max_siblings: int,
+    allow_mixed_source_chains: bool = False,
 ) -> None:
     if ancestors:
-        print("\nANCESTOR PATHS")
+        print("\nDIRECT PARENTS (normalized child --is_a--> parent)")
+        for anchor in anchor_cuis:
+            links = taxonomy_index.parents(anchor)
+            if not links:
+                print(f"  No indexed direct is_a parents for {describe(cache, anchor)}")
+                continue
+            for link in links:
+                print(
+                    f"  {describe(cache, anchor)} --is_a--> "
+                    f"{describe(cache, link.parent)} "
+                    f"[{link.source}; {link.confidence}; raw "
+                    f"{link.relation}:{link.relation_attribute}]"
+                )
+
+        title = (
+            "CANDIDATE MIXED-SOURCE ANCESTOR CHAINS"
+            if allow_mixed_source_chains
+            else "SOURCE-CONSISTENT ANCESTOR CHAINS"
+        )
+        print(f"\n{title}")
         for anchor in anchor_cuis:
             paths = taxonomy_index.ancestor_paths(
                 anchor,
                 max_depth=max_depth,
                 max_paths=max_paths,
+                allow_mixed_source_chains=allow_mixed_source_chains,
             )
             if not paths:
-                print(f"  No indexed ancestor path for {describe(cache, anchor)}")
+                print(f"  No indexed ancestor chain for {describe(cache, anchor)}")
                 continue
-            for path_number, path in enumerate(paths, start=1):
-                print(f"  Path {path_number}: {describe(cache, anchor)}")
+            for chain_number, path in enumerate(paths, start=1):
+                print(f"  Chain {chain_number}: {describe(cache, anchor)}")
                 for link in path:
                     print(
-                        f"    --is_a [{link.source}; {link.confidence}; "
-                        f"{link.relation}:{link.relation_attribute}]--> "
-                        f"{describe(cache, link.parent)}"
+                        f"    --is_a--> {describe(cache, link.parent)} "
+                        f"[{link.source}; {link.confidence}; raw "
+                        f"{link.relation}:{link.relation_attribute}]"
                     )
 
     if siblings:
@@ -176,17 +197,21 @@ def interactive_loop(
     max_depth: int,
     max_paths: int,
     max_siblings: int,
+    allow_mixed_source_chains: bool = False,
 ) -> None:
     """Query the already-loaded indexes without rescanning MRREL."""
     print(
         "Interactive semantic explorer. Enter a CPT code, or use "
         "'compare CPT_A CPT_B', 'depth N', 'paths N', 'siblings N', "
-        "'help', or 'quit'."
+        f"'mixed on|off', 'help', or 'quit'. Mixed-source chains are "
+        f"{'on' if allow_mixed_source_chains else 'off'}."
     )
     while True:
         try:
             command = input(
-                f"cpt [depth={max_depth}, paths={max_paths}, siblings={max_siblings}]> "
+                f"cpt [depth={max_depth}, paths={max_paths}, "
+                f"siblings={max_siblings}, mixed="
+                f"{'on' if allow_mixed_source_chains else 'off'}]> "
             ).strip()
         except EOFError:
             print()
@@ -198,11 +223,24 @@ def interactive_loop(
         if command.lower() == "help":
             print(
                 "Enter a CPT code. Commands: compare CPT_A CPT_B, depth N, "
-                "paths N, siblings N, cui C1234567, quit."
+                f"paths N, siblings N, mixed on|off (currently "
+                f"{'on' if allow_mixed_source_chains else 'off'}), "
+                "cui C1234567, quit. Mixed-source chains are off by default."
             )
             continue
 
         parts = command.split()
+        if len(parts) == 2 and parts[0].lower() == "mixed":
+            setting = parts[1].lower()
+            if setting not in {"on", "off"}:
+                print("Expected 'mixed on' or 'mixed off'.")
+                continue
+            allow_mixed_source_chains = setting == "on"
+            print(
+                "Mixed-source ancestor chains "
+                + ("enabled." if allow_mixed_source_chains else "disabled.")
+            )
+            continue
         if len(parts) == 3 and parts[0].lower() == "compare":
             show_role_comparison(cache, assertion_store, parts[1], parts[2])
             continue
@@ -244,6 +282,7 @@ def interactive_loop(
             max_depth=max_depth,
             max_paths=max_paths,
             max_siblings=max_siblings,
+            allow_mixed_source_chains=allow_mixed_source_chains,
         )
 
 
@@ -284,6 +323,12 @@ def main() -> None:
     parser.add_argument("--max_depth", "--max-depth", type=int, default=6)
     parser.add_argument("--max_paths", "--max-paths", type=int, default=50)
     parser.add_argument("--max_siblings", "--max-siblings", type=int, default=25)
+    parser.add_argument(
+        "--allow-mixed-source-chains",
+        "--allow_mixed_source_chains",
+        action="store_true",
+        help="Allow ancestor chains to mix source vocabularies (default: source-consistent).",
+    )
     parser.add_argument(
         "--interactive",
         action="store_true",
@@ -334,6 +379,7 @@ def main() -> None:
             max_depth=args.max_depth,
             max_paths=args.max_paths,
             max_siblings=args.max_siblings,
+            allow_mixed_source_chains=args.allow_mixed_source_chains,
         )
         return
     if not args.cpt and not args.cui:
@@ -429,6 +475,7 @@ def main() -> None:
             max_depth=args.max_depth,
             max_paths=args.max_paths,
             max_siblings=args.max_siblings,
+            allow_mixed_source_chains=args.allow_mixed_source_chains,
         )
 
 

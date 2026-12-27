@@ -73,21 +73,42 @@ class DirectedTaxonomyIndex:
         cui: str,
         max_depth: int,
         max_paths: int = 50,
+        allow_mixed_source_chains: bool = False,
     ) -> tuple[tuple[TaxonomyLink, ...], ...]:
-        """Return cycle-safe, source-qualified paths from a CUI to ancestors."""
+        """Return cycle-safe paths, keeping one source across each chain by default."""
         completed = []
-        frontier = [(cui, (), frozenset({cui}))]
+        frontier = [(cui, (), frozenset({cui}), None)]
         while frontier and len(completed) < max_paths:
-            current, path, seen = frontier.pop(0)
+            current, path, seen, chain_source = frontier.pop(0)
             parents = self.parents(current)
             if not parents or len(path) >= max_depth:
                 if path:
                     completed.append(path)
                 continue
+            continuations = []
             for link in parents:
                 if link.parent in seen:
                     continue
-                frontier.append((link.parent, path + (link,), seen | {link.parent}))
+                if (
+                    not allow_mixed_source_chains
+                    and chain_source is not None
+                    and link.source != chain_source
+                ):
+                    continue
+                continuations.append(link)
+            if not continuations:
+                if path:
+                    completed.append(path)
+                continue
+            for link in continuations:
+                frontier.append(
+                    (
+                        link.parent,
+                        path + (link,),
+                        seen | {link.parent},
+                        chain_source or link.source,
+                    )
+                )
         return tuple(completed)
 
 
