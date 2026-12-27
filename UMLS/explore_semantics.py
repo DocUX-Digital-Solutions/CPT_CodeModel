@@ -34,6 +34,26 @@ def describe(cache: UMLSCache, cui: str) -> str:
     )
 
 
+def describe_compact(cache: UMLSCache, cui: str) -> str:
+    source_identifier = getattr(cache, "source_identifier_for_cui", None)
+    source = (
+        source_identifier(cui)
+        if source_identifier
+        else getattr(cache, "sab_for_cui", {}).get(cui, "UNKNOWN")
+    )
+    term = cache.cui_to_preferred_term.get(cui, "NO DESCRIPTION")
+    if "retired" in term.lower():
+        term = next(
+            (
+                candidate
+                for candidate in getattr(cache, "cui_to_terms", {}).get(cui, ())
+                if "retired" not in candidate.lower()
+            ),
+            term,
+        )
+    return f"{cui} [{source}] '{term}'"
+
+
 def show_taxonomy(
     cache: UMLSCache,
     taxonomy_index,
@@ -308,7 +328,10 @@ def show_taxonomy_comparison(
     *,
     max_depth: int,
     source_consistent_chains: bool = False,
+    compact: bool = False,
 ) -> None:
+    if compact:
+        source_consistent_chains = False
     first_cuis = cpt_cuis(cache, first_code)
     second_cuis = cpt_cuis(cache, second_code)
     if not first_cuis or not second_cuis:
@@ -317,7 +340,14 @@ def show_taxonomy_comparison(
             for code, cuis in ((first_code, first_cuis), (second_code, second_cuis))
             if not cuis
         ]
-        print(f"No cache CUI for CPT {', '.join(missing)}.")
+        if compact:
+            print(
+                f"\nCOLLAPSED CROSS-VOCABULARY NEAREST COMMON ANCESTORS "
+                f"(max depth {max_depth}; up to 5)\n"
+                f"  No cache CUI for CPT {', '.join(missing)}."
+            )
+        else:
+            print(f"No cache CUI for CPT {', '.join(missing)}.")
         return
 
     roots = set(first_cuis) | set(second_cuis)
@@ -341,12 +371,13 @@ def show_taxonomy_comparison(
             second_parents_by_source[source].add(parent)
 
     sources = sorted(set(first_parents_by_source) | set(second_parents_by_source))
-    print(f"\nTAXONOMY COMPARISON: {first_code} vs {second_code}")
-    if not sources:
+    if not compact:
+        print(f"\nTAXONOMY COMPARISON: {first_code} vs {second_code}")
+    if not sources and not compact:
         print("  No indexed direct taxonomy parents for either CPT code.")
         return
 
-    if not source_consistent_chains:
+    if not compact and not source_consistent_chains:
         print("\nCOLLAPSED CROSS-VOCABULARY DIRECT PARENT COMPARISON")
         for title, parents in (
             (
@@ -449,63 +480,71 @@ def show_taxonomy_comparison(
         if not nearest:
             print("  None.")
         for ancestor in nearest:
-            first_sources = ", ".join(sorted(first_provenance[ancestor]))
-            second_sources = ", ".join(sorted(second_provenance[ancestor]))
-            print(
-                f"  {describe(cache, ancestor)} "
-                f"[{first_code} distance={first_distances[ancestor]}, "
-                f"sources={first_sources}; {second_code} "
-                f"distance={second_distances[ancestor]}, "
-                f"sources={second_sources}]"
-            )
-
-    print("\nSOURCE-SPECIFIC TAXONOMY COMPARISON AUDIT")
-    for source in sources:
-        first = first_parents_by_source[source]
-        second = second_parents_by_source[source]
-        print(f"\nSOURCE: {source}")
-        for title, parents in (
-            ("SHARED DIRECT PARENTS", first & second),
-            (f"ONLY-FIRST ({first_code})", first - second),
-            (f"ONLY-SECOND ({second_code})", second - first),
-        ):
-            print(f"  {title}")
-            if not parents:
-                print("    None.")
-                continue
-            if title.startswith("ONLY-"):
+            if compact:
                 print(
-                    "    Distinct direct parents are "
-                    "first_hop_contrast_candidate only; this does not imply "
-                    "mutual exclusivity."
+                    f"  {describe_compact(cache, ancestor)} "
+                    f"[{first_code} distance={first_distances[ancestor]}, "
+                    f"{second_code} distance={second_distances[ancestor]}]"
                 )
-                for parent in sorted(parents):
-                    print(
-                        f"    first_hop_contrast_candidate: {describe(cache, parent)}"
-                    )
             else:
-                for parent in sorted(parents):
-                    print(f"    {describe(cache, parent)}")
+                first_sources = ", ".join(sorted(first_provenance[ancestor]))
+                second_sources = ", ".join(sorted(second_provenance[ancestor]))
+                print(
+                    f"  {describe(cache, ancestor)} "
+                    f"[{first_code} distance={first_distances[ancestor]}, "
+                    f"sources={first_sources}; {second_code} "
+                    f"distance={second_distances[ancestor]}, "
+                    f"sources={second_sources}]"
+                )
 
-        first_distances, _ = distances_for(first_cuis, source=source)
-        second_distances, _ = distances_for(second_cuis, source=source)
-        nearest = sorted(
-            set(first_distances) & set(second_distances),
-            key=lambda ancestor: (
-                max(first_distances[ancestor], second_distances[ancestor]),
-                first_distances[ancestor] + second_distances[ancestor],
-                ancestor,
-            ),
-        )[:5]
-        print(f"  NEAREST COMMON ANCESTORS (max depth {max_depth}; up to 5)")
-        if not nearest:
-            print("    None.")
-        for ancestor in nearest:
-            print(
-                f"    {describe(cache, ancestor)} "
-                f"[{first_code} distance={first_distances[ancestor]}, "
-                f"{second_code} distance={second_distances[ancestor]}]"
-            )
+    if not compact:
+        print("\nSOURCE-SPECIFIC TAXONOMY COMPARISON AUDIT")
+        for source in sources:
+            first = first_parents_by_source[source]
+            second = second_parents_by_source[source]
+            print(f"\nSOURCE: {source}")
+            for title, parents in (
+                ("SHARED DIRECT PARENTS", first & second),
+                (f"ONLY-FIRST ({first_code})", first - second),
+                (f"ONLY-SECOND ({second_code})", second - first),
+            ):
+                print(f"  {title}")
+                if not parents:
+                    print("    None.")
+                    continue
+                if title.startswith("ONLY-"):
+                    print(
+                        "    Distinct direct parents are "
+                        "first_hop_contrast_candidate only; this does not imply "
+                        "mutual exclusivity."
+                    )
+                    for parent in sorted(parents):
+                        print(
+                            f"    first_hop_contrast_candidate: {describe(cache, parent)}"
+                        )
+                else:
+                    for parent in sorted(parents):
+                        print(f"    {describe(cache, parent)}")
+
+            first_distances, _ = distances_for(first_cuis, source=source)
+            second_distances, _ = distances_for(second_cuis, source=source)
+            nearest = sorted(
+                set(first_distances) & set(second_distances),
+                key=lambda ancestor: (
+                    max(first_distances[ancestor], second_distances[ancestor]),
+                    first_distances[ancestor] + second_distances[ancestor],
+                    ancestor,
+                ),
+            )[:5]
+            print(f"  NEAREST COMMON ANCESTORS (max depth {max_depth}; up to 5)")
+            if not nearest:
+                print("    None.")
+            for ancestor in nearest:
+                print(
+                    f"    {describe(cache, ancestor)} "
+                    f"[{first_code} distance={first_distances[ancestor]}, "
+                    f"{second_code} distance={second_distances[ancestor]}]"
+                )
 
 
 def show_branch_associated_role_contrast_hypotheses(
@@ -517,6 +556,7 @@ def show_branch_associated_role_contrast_hypotheses(
     *,
     max_depth: int,
     source_consistent_chains: bool = False,
+    compact: bool = False,
 ) -> None:
     """Suggest structural role contrasts without interpreting them as criteria."""
     first_cuis = cpt_cuis(cache, first_code)
@@ -524,12 +564,19 @@ def show_branch_associated_role_contrast_hypotheses(
     print(
         f"\nBRANCH-ASSOCIATED ROLE CONTRAST HYPOTHESES: {first_code} vs {second_code}"
     )
-    print(
-        "  Ranked/capped hypothesis view: has_procedure_site, then "
-        "has_procedure_device, then has_method, then other predicates; "
-        "at most 3 per predicate and 8 total. Full raw evidence remains "
-        "in the PROCEDURE_ROLE COMPARISON below."
-    )
+    if compact:
+        print(
+            "  Ranked: has_procedure_site, has_procedure_device, "
+            "has_method, then other; max 3 per predicate, 8 total."
+        )
+        source_consistent_chains = False
+    else:
+        print(
+            "  Ranked/capped hypothesis view: has_procedure_site, then "
+            "has_procedure_device, then has_method, then other predicates; "
+            "at most 3 per predicate and 8 total. Full raw evidence remains "
+            "in the PROCEDURE_ROLE COMPARISON below."
+        )
     if not first_cuis or not second_cuis:
         missing = [
             code
@@ -685,13 +732,14 @@ def show_branch_associated_role_contrast_hypotheses(
                     )
 
     mode = "source-consistent" if source_consistent_chains else "collapsed"
-    print(
-        f"  Candidate pairs require distinct, non-ancestor fillers and a common "
-        f"procedure ancestor ({mode}; max depth {max_depth})."
-    )
+    if not compact:
+        print(
+            f"  Candidate pairs require distinct, non-ancestor fillers and a common "
+            f"procedure ancestor ({mode}; max depth {max_depth})."
+        )
     if not hypotheses:
         print("  None.")
-        if skipped_by_ancestry:
+        if skipped_by_ancestry and not compact:
             print(
                 f"  Suppressed {skipped_by_ancestry} pair(s) because the fillers "
                 "are equal by ancestry under the active taxonomy traversal."
@@ -723,6 +771,37 @@ def show_branch_associated_role_contrast_hypotheses(
 
     for number, (key, evidence) in enumerate(displayed_hypotheses, start=1):
         predicate, first_filler, second_filler = key
+        if compact:
+            best_ancestor = min(
+                evidence["procedure_evidence"],
+                key=lambda item: (
+                    max(item[3], item[4]),
+                    item[3] + item[4],
+                    item[2],
+                    item[0],
+                    item[1],
+                ),
+            )
+            (
+                _first_cui,
+                _second_cui,
+                ancestor,
+                first_distance,
+                second_distance,
+                _source,
+                _first_sources,
+                _second_sources,
+            ) = best_ancestor
+            print(
+                f"  H{number:03d} — {predicate}: {first_code} "
+                f"{describe_compact(cache, first_filler)}; {second_code} "
+                f"{describe_compact(cache, second_filler)}; shared ancestor "
+                f"{describe_compact(cache, ancestor)} "
+                f"[{first_code} distance={first_distance}, "
+                f"{second_code} distance={second_distance}]; raw assertion IDs "
+                f"{', '.join(sorted(evidence['assertions']))}"
+            )
+            continue
         print(
             f"  H{number:03d} — {predicate}: {first_code} filler "
             f"{describe(cache, first_filler)}; {second_code} filler "
@@ -787,11 +866,16 @@ def show_branch_associated_role_contrast_hypotheses(
                 f"[{first_code} distance={first_distance}; "
                 f"{second_code} distance={second_distance}{provenance}]"
             )
-    print(
-        "  Disclaimer: these are plausible explanations for taxonomy separation "
-        "only—not a formal CPT criterion, an absence claim, mutual-exclusivity "
-        "claim, or billing rule. No anatomy partonomy or exclusivity is inferred."
-    )
+    if compact:
+        print(
+            "  Disclaimer: hypotheses only; not CPT criteria, absence, exclusivity, or billing rules."
+        )
+    else:
+        print(
+            "  Disclaimer: these are plausible explanations for taxonomy separation "
+            "only—not a formal CPT criterion, an absence claim, mutual-exclusivity "
+            "claim, or billing rule. No anatomy partonomy or exclusivity is inferred."
+        )
 
 
 def show_role_comparison(
@@ -1118,7 +1202,8 @@ def interactive_loop(
     """Query the already-loaded indexes without rescanning MRREL."""
     print(
         "Interactive semantic explorer. Enter a CPT code, or use "
-        "'compare CPT_A CPT_B', 'depth N', 'paths N', 'siblings N', "
+        "'compare CPT_A CPT_B' [compact], 'compare-compact CPT_A CPT_B', "
+        "'depth N', 'paths N', 'siblings N', "
         "'audit CPT_A CPT_B', 'inventory', "
         f"'strict on|off', 'help', or 'quit'. Source-consistent chains "
         f"are {'on' if source_consistent_chains else 'off'} (collapsed by default)."
@@ -1139,7 +1224,9 @@ def interactive_loop(
             return
         if command.lower() == "help":
             print(
-                "Enter a CPT code. Commands: compare CPT_A CPT_B, depth N, "
+                "Enter a CPT code. Commands: compare CPT_A CPT_B "
+                "[compact] (or compare CPT_A CPT_B compact / "
+                "compare-compact CPT_A CPT_B), depth N, "
                 f"paths N, siblings N, strict on|off (currently "
                 f"{'on' if source_consistent_chains else 'off'}), "
                 "cui C1234567, audit CPT_A CPT_B, inventory, quit. "
@@ -1174,6 +1261,31 @@ def interactive_loop(
             print(
                 "Source-consistent ancestor chains "
                 + ("enabled." if source_consistent_chains else "disabled.")
+            )
+            continue
+        compact_compare = (
+            len(parts) == 4
+            and parts[0].lower() == "compare"
+            and parts[3].lower() == "compact"
+        ) or (len(parts) == 3 and parts[0].lower() == "compare-compact")
+        if compact_compare:
+            first_code, second_code = parts[1], parts[2]
+            show_taxonomy_comparison(
+                cache,
+                taxonomy_index,
+                first_code,
+                second_code,
+                max_depth=max_depth,
+                compact=True,
+            )
+            show_branch_associated_role_contrast_hypotheses(
+                cache,
+                assertion_store,
+                taxonomy_index,
+                first_code,
+                second_code,
+                max_depth=max_depth,
+                compact=True,
             )
             continue
         if len(parts) == 3 and parts[0].lower() == "compare":
