@@ -508,6 +508,292 @@ def show_taxonomy_comparison(
             )
 
 
+def show_branch_associated_role_contrast_hypotheses(
+    cache: UMLSCache,
+    assertion_store,
+    taxonomy_index,
+    first_code: str,
+    second_code: str,
+    *,
+    max_depth: int,
+    source_consistent_chains: bool = False,
+) -> None:
+    """Suggest structural role contrasts without interpreting them as criteria."""
+    first_cuis = cpt_cuis(cache, first_code)
+    second_cuis = cpt_cuis(cache, second_code)
+    print(
+        f"\nBRANCH-ASSOCIATED ROLE CONTRAST HYPOTHESES: {first_code} vs {second_code}"
+    )
+    print(
+        "  Ranked/capped hypothesis view: has_procedure_site, then "
+        "has_procedure_device, then has_method, then other predicates; "
+        "at most 3 per predicate and 8 total. Full raw evidence remains "
+        "in the PROCEDURE_ROLE COMPARISON below."
+    )
+    if not first_cuis or not second_cuis:
+        missing = [
+            code
+            for code, cuis in ((first_code, first_cuis), (second_code, second_cuis))
+            if not cuis
+        ]
+        print(f"  No cache CUI for CPT {', '.join(missing)}.")
+        return
+
+    def roles(cuis: list[str]) -> dict[tuple[str, str, str], list]:
+        found = defaultdict(list)
+        for cui in cuis:
+            for assertion in assertion_store.assertions_for_cui(cui):
+                if assertion.family == "procedure_role" and assertion.subject == cui:
+                    found[_role_assertion_identity(assertion)].append(assertion)
+        return found
+
+    first = roles(first_cuis)
+    second = roles(second_cuis)
+    exact_keys = {(predicate, filler) for predicate, _, filler in first} & {
+        (predicate, filler) for predicate, _, filler in second
+    }
+    unmatched_first = [
+        identity
+        for identity in sorted(first)
+        if (identity[0], identity[2]) not in exact_keys
+    ]
+    unmatched_second = [
+        identity
+        for identity in sorted(second)
+        if (identity[0], identity[2]) not in exact_keys
+    ]
+
+    # Keep references aligned with the U### identifiers in the adjacent role
+    # comparison, which is generated in first-code then second-code order.
+    assertion_ids = {}
+    next_id = 1
+    for side, identities in (
+        ("first", unmatched_first),
+        ("second", unmatched_second),
+    ):
+        for identity in identities:
+            assertion_ids[(side, identity)] = f"U{next_id:03d}"
+            next_id += 1
+
+    def common_procedure_ancestors(first_cui: str, second_cui: str) -> list[tuple]:
+        excluded_roots = set(first_cuis) | set(second_cuis)
+        candidates = []
+        if source_consistent_chains:
+            sources = {
+                link.source
+                for cui in (first_cui, second_cui)
+                for link in taxonomy_index.parents(cui)
+            }
+            for source in sources:
+                first_distances = taxonomy_index.ancestor_distances(
+                    first_cui, source, max_depth
+                )
+                second_distances = taxonomy_index.ancestor_distances(
+                    second_cui, source, max_depth
+                )
+                for ancestor in set(first_distances) & set(second_distances):
+                    if ancestor not in excluded_roots:
+                        candidates.append(
+                            (
+                                ancestor,
+                                first_distances[ancestor],
+                                second_distances[ancestor],
+                                source,
+                                frozenset({source}),
+                                frozenset({source}),
+                            )
+                        )
+        else:
+            first_found = taxonomy_index.ancestor_distance_provenance(
+                first_cui, max_depth
+            )
+            second_found = taxonomy_index.ancestor_distance_provenance(
+                second_cui, max_depth
+            )
+            candidates = [
+                (
+                    ancestor,
+                    first_found[ancestor][0],
+                    second_found[ancestor][0],
+                    None,
+                    frozenset(first_found[ancestor][1]),
+                    frozenset(second_found[ancestor][1]),
+                )
+                for ancestor in set(first_found) & set(second_found)
+                if ancestor not in excluded_roots
+            ]
+        candidates.sort(
+            key=lambda item: (
+                max(item[1], item[2]),
+                item[1] + item[2],
+                item[0],
+                item[3] or "",
+            )
+        )
+        return candidates[:3]
+
+    hypotheses = defaultdict(lambda: defaultdict(set))
+    skipped_by_ancestry = 0
+    for first_identity in unmatched_first:
+        predicate, _, first_filler = first_identity
+        for second_identity in unmatched_second:
+            second_predicate, _, second_filler = second_identity
+            if predicate != second_predicate or first_filler == second_filler:
+                continue
+            if (
+                _role_filler_ancestry(
+                    taxonomy_index,
+                    first_filler,
+                    second_filler,
+                    max_depth=max_depth,
+                    source_consistent_chains=source_consistent_chains,
+                )
+                is not None
+                or _role_filler_ancestry(
+                    taxonomy_index,
+                    second_filler,
+                    first_filler,
+                    max_depth=max_depth,
+                    source_consistent_chains=source_consistent_chains,
+                )
+                is not None
+            ):
+                skipped_by_ancestry += 1
+                continue
+
+            for first_cui in first_cuis:
+                if first_identity[1] != first_cui:
+                    continue
+                for second_cui in second_cuis:
+                    if second_identity[1] != second_cui:
+                        continue
+                    ancestors = common_procedure_ancestors(first_cui, second_cui)
+                    if not ancestors:
+                        continue
+                    hypothesis_key = (predicate, first_filler, second_filler)
+                    references = hypotheses[hypothesis_key]
+                    # Sets collapse reciprocal/equivalent raw rows and repeated
+                    # normalized evidence while retaining each direct reference.
+                    references["assertions"].update(
+                        (
+                            assertion_ids[("first", first_identity)],
+                            assertion_ids[("second", second_identity)],
+                        )
+                    )
+                    references["procedure_evidence"].update(
+                        (first_cui, second_cui, *ancestor) for ancestor in ancestors
+                    )
+
+    mode = "source-consistent" if source_consistent_chains else "collapsed"
+    print(
+        f"  Candidate pairs require distinct, non-ancestor fillers and a common "
+        f"procedure ancestor ({mode}; max depth {max_depth})."
+    )
+    if not hypotheses:
+        print("  None.")
+        if skipped_by_ancestry:
+            print(
+                f"  Suppressed {skipped_by_ancestry} pair(s) because the fillers "
+                "are equal by ancestry under the active taxonomy traversal."
+            )
+    predicate_rank = {
+        "has_procedure_site": 0,
+        "has_procedure_device": 1,
+        "has_method": 2,
+    }
+    ranked_hypotheses = sorted(
+        hypotheses.items(),
+        key=lambda item: (
+            predicate_rank.get(item[0][0], 3),
+            item[0][0],
+            item[0][1],
+            item[0][2],
+        ),
+    )
+    displayed_hypotheses = []
+    displayed_by_predicate = defaultdict(int)
+    for key, evidence in ranked_hypotheses:
+        predicate = key[0]
+        if displayed_by_predicate[predicate] >= 3:
+            continue
+        if len(displayed_hypotheses) >= 8:
+            break
+        displayed_hypotheses.append((key, evidence))
+        displayed_by_predicate[predicate] += 1
+
+    for number, (key, evidence) in enumerate(displayed_hypotheses, start=1):
+        predicate, first_filler, second_filler = key
+        print(
+            f"  H{number:03d} — {predicate}: {first_code} filler "
+            f"{describe(cache, first_filler)}; {second_code} filler "
+            f"{describe(cache, second_filler)}"
+        )
+        print(
+            f"    Structural role evidence: direct procedure-role assertions "
+            f"have the same normalized predicate but different fillers; fillers "
+            f"are not equal and neither is an indexed is_a ancestor of the other."
+        )
+        print(
+            f"    Direct assertion references: "
+            f"{', '.join(sorted(evidence['assertions']))}"
+        )
+        for side_name, side_code, rows, side_identities, filler in (
+            ("first", first_code, first, unmatched_first, first_filler),
+            ("second", second_code, second, unmatched_second, second_filler),
+        ):
+            print(f"    {side_code} raw assertion(s):")
+            for identity in side_identities:
+                if identity[0] != predicate or identity[2] != filler:
+                    continue
+                reference = assertion_ids[(side_name, identity)]
+                if reference not in evidence["assertions"]:
+                    continue
+                for assertion in rows[identity]:
+                    print(
+                        f"      {reference}: "
+                        f"{_format_raw_role_assertion(cache, assertion)}"
+                    )
+        for (
+            first_cui,
+            second_cui,
+            ancestor,
+            first_distance,
+            second_distance,
+            source,
+            first_sources,
+            second_sources,
+        ) in sorted(
+            evidence["procedure_evidence"],
+            key=lambda item: (
+                item[0],
+                item[1],
+                item[2],
+                item[3],
+                item[4],
+                item[5] or "",
+                tuple(sorted(item[6])),
+                tuple(sorted(item[7])),
+            ),
+        ):
+            provenance = (
+                f"; source={source}"
+                if source is not None
+                else f"; {first_code} sources={', '.join(sorted(first_sources))}; "
+                f"{second_code} sources={', '.join(sorted(second_sources))}"
+            )
+            print(
+                f"    Common procedure ancestor for {describe(cache, first_cui)} / "
+                f"{describe(cache, second_cui)}: {describe(cache, ancestor)} "
+                f"[{first_code} distance={first_distance}; "
+                f"{second_code} distance={second_distance}{provenance}]"
+            )
+    print(
+        "  Disclaimer: these are plausible explanations for taxonomy separation "
+        "only—not a formal CPT criterion, an absence claim, mutual-exclusivity "
+        "claim, or billing rule. No anatomy partonomy or exclusivity is inferred."
+    )
+
+
 def show_role_comparison(
     cache: UMLSCache,
     assertion_store,
@@ -893,6 +1179,15 @@ def interactive_loop(
         if len(parts) == 3 and parts[0].lower() == "compare":
             show_taxonomy_comparison(
                 cache,
+                taxonomy_index,
+                parts[1],
+                parts[2],
+                max_depth=max_depth,
+                source_consistent_chains=source_consistent_chains,
+            )
+            show_branch_associated_role_contrast_hypotheses(
+                cache,
+                assertion_store,
                 taxonomy_index,
                 parts[1],
                 parts[2],
