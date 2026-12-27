@@ -96,9 +96,18 @@ class DirectedTaxonomyIndex:
         cui: str,
         max_depth: int,
         max_paths: int = 50,
-        allow_mixed_source_chains: bool = False,
+        source_consistent_chains: bool = False,
+        allow_mixed_source_chains: bool | None = None,
     ) -> tuple[tuple[TaxonomyLink, ...], ...]:
-        """Return cycle-safe paths, keeping one source across each chain by default."""
+        """Return cycle-safe paths, collapsing sources by default.
+
+        ``allow_mixed_source_chains`` is retained for callers of the earlier
+        API; when provided, it takes precedence over
+        ``source_consistent_chains``.
+        """
+        if allow_mixed_source_chains is not None:
+            source_consistent_chains = not allow_mixed_source_chains
+
         completed = []
         frontier = [(cui, (), frozenset({cui}), None)]
         while frontier and len(completed) < max_paths:
@@ -113,7 +122,7 @@ class DirectedTaxonomyIndex:
                 if link.parent in seen:
                     continue
                 if (
-                    not allow_mixed_source_chains
+                    source_consistent_chains
                     and chain_source is not None
                     and link.source != chain_source
                 ):
