@@ -11,7 +11,7 @@ from typing import Iterable
 
 INITIAL_SABS = frozenset({"CPT", "MEDCIN", "SNOMEDCT_US"})
 TAXONOMY_INDEX_FILE = "directed_taxonomy_v1.pkl"
-DIRECT_ASSERTION_DB_FILE = "direct_assertions_v2.sqlite"
+DIRECT_ASSERTION_DB_FILE = "direct_assertions_v4.sqlite"
 RAW_RELATION_AUDIT_DB_FILE = "raw_mrrel_audit_v1.sqlite"
 PRESENTATION_RELATIONS = frozenset(
     {
@@ -43,6 +43,21 @@ class SemanticAssertion:
     source: str
     confidence: str
     raw: RawAssertion
+    comparison_role: str | None = None
+    modality: str | None = None
+
+
+def _base_comparison_role(predicate: str) -> str:
+    """Map normalized role predicates to the role shared across modalities."""
+    return {
+        "has_procedure_site": "procedure_site",
+        "possibly_has_procedure_site": "procedure_site",
+        "has_procedure_device": "procedure_device",
+        "has_method": "method",
+        "possibly_has_method": "method",
+        "has_excluded_method": "method",
+        "uses_substance": "substance",
+    }.get(predicate, predicate)
 
 
 @dataclass(frozen=True)
@@ -56,6 +71,13 @@ class RelationPolicy:
     modality: str
     evidence_tier: str = "primary"
     sources: frozenset[str] = INITIAL_SABS
+    comparison_role: str = ""
+
+    def __post_init__(self):
+        if not self.comparison_role:
+            object.__setattr__(
+                self, "comparison_role", _base_comparison_role(self.predicate)
+            )
 
 
 PROCEDURE_ROLE_POLICIES = (
@@ -96,6 +118,44 @@ PROCEDURE_ROLE_POLICIES = (
         "possibly_has_procedure_site",
         True,
         "possible",
+    ),
+    *(
+        policy
+        for source in ("CPT", "SNOMEDCT_US", "MEDCIN")
+        for policy in (
+            RelationPolicy(
+                "RO",
+                "method_of_excluded",
+                "has_excluded_method",
+                False,
+                "excluded",
+                sources=frozenset({source}),
+            ),
+            RelationPolicy(
+                "RO",
+                "has_excluded_method",
+                "has_excluded_method",
+                True,
+                "excluded",
+                sources=frozenset({source}),
+            ),
+            RelationPolicy(
+                "RO",
+                "substance_used_by",
+                "uses_substance",
+                False,
+                "required",
+                sources=frozenset({source}),
+            ),
+            RelationPolicy(
+                "RO",
+                "uses_substance",
+                "uses_substance",
+                True,
+                "required",
+                sources=frozenset({source}),
+            ),
+        )
     ),
 )
 
@@ -345,7 +405,15 @@ def derive_assertions(raw: RawAssertion) -> tuple[SemanticAssertion, ...]:
     """
     confidence = _source_confidence(raw.source)
 
-    def derived(family: str, predicate: str, subject: str, object: str):
+    def derived(
+        family: str,
+        predicate: str,
+        subject: str,
+        object: str,
+        *,
+        comparison_role: str | None = None,
+        modality: str | None = None,
+    ):
         return SemanticAssertion(
             family=family,
             predicate=predicate,
@@ -354,6 +422,8 @@ def derive_assertions(raw: RawAssertion) -> tuple[SemanticAssertion, ...]:
             source=raw.source,
             confidence=confidence,
             raw=raw,
+            comparison_role=comparison_role,
+            modality=modality,
         )
 
     # CHD:isa and PAR:inverse_isa are reciprocal encodings. Both normalize to
@@ -374,7 +444,16 @@ def derive_assertions(raw: RawAssertion) -> tuple[SemanticAssertion, ...]:
                 if policy.reverse
                 else (raw.subject, raw.object)
             )
-            return (derived("procedure_role", policy.predicate, subject, object),)
+            return (
+                derived(
+                    "procedure_role",
+                    policy.predicate,
+                    subject,
+                    object,
+                    comparison_role=policy.comparison_role,
+                    modality=policy.modality,
+                ),
+            )
 
     if raw.relation == "RO" and raw.relation_attribute == "do_not_code_with":
         subject, object = sorted((raw.subject, raw.object))
@@ -468,7 +547,8 @@ class DirectAssertionStore:
     def assertions_for_cui(self, cui: str) -> tuple[SemanticAssertion, ...]:
         rows = self.connection.execute(
             """
-            SELECT family, predicate, subject, object, source, confidence, relation, relation_attribute
+            SELECT family, predicate, comparison_role, modality, subject, object,
+                   source, confidence, relation, relation_attribute
             FROM assertion
             WHERE subject = ? OR object = ?
             ORDER BY family, predicate, subject, object, source
@@ -490,10 +570,14 @@ class DirectAssertionStore:
                     relation_attribute=relation_attribute,
                     source=source,
                 ),
+                comparison_role=comparison_role or None,
+                modality=modality or None,
             )
             for (
                 family,
                 predicate,
+                comparison_role,
+                modality,
                 subject,
                 object,
                 source,
@@ -681,13 +765,18 @@ def build_direct_assertion_store(
         CREATE TABLE assertion (
             family TEXT NOT NULL,
             predicate TEXT NOT NULL,
+            comparison_role TEXT NOT NULL,
+            modality TEXT NOT NULL,
             subject TEXT NOT NULL,
             object TEXT NOT NULL,
             source TEXT NOT NULL,
             confidence TEXT NOT NULL,
             relation TEXT NOT NULL,
             relation_attribute TEXT NOT NULL,
-            UNIQUE (family, predicate, subject, object, source, confidence)
+            UNIQUE (
+                family, predicate, comparison_role, modality,
+                subject, object, source, confidence
+            )
         );
         CREATE INDEX assertion_subject_idx ON assertion(subject);
         CREATE INDEX assertion_object_idx ON assertion(object);
@@ -705,12 +794,15 @@ def build_direct_assertion_store(
             cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO assertion (
-                    family, predicate, subject, object, source, confidence, relation, relation_attribute
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    family, predicate, comparison_role, modality, subject, object,
+                    source, confidence, relation, relation_attribute
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     assertion.family,
                     assertion.predicate,
+                    assertion.comparison_role or "",
+                    assertion.modality or "",
                     assertion.subject,
                     assertion.object,
                     assertion.source,

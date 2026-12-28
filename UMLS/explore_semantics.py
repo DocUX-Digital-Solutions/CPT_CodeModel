@@ -277,6 +277,69 @@ def _format_raw_relation(cache: UMLSCache, fields: tuple[str, ...]) -> str:
     )
 
 
+def _direct_policy_evidence(
+    assertion_store, audit_store, cuis: list[str], family: str
+) -> dict[tuple[str, str, str, str], set[tuple[str, ...]]]:
+    """Return direct normalized assertions and every available raw provenance row."""
+    evidence = defaultdict(set)
+    if audit_store is not None:
+        for cui in cuis:
+            for row in audit_store.relations_for_cui(cui):
+                fields = _raw_relation_fields(row)
+                subject, relation, object_cui, rela, source, *_metadata = fields
+                raw = RawAssertion(subject, relation, object_cui, rela, source)
+                for assertion in derive_assertions(raw):
+                    if assertion.family == family and assertion.subject == cui:
+                        if assertion.comparison_role and assertion.modality:
+                            evidence[
+                                (
+                                    assertion.comparison_role,
+                                    assertion.modality,
+                                    assertion.predicate,
+                                    assertion.object,
+                                )
+                            ].add(fields)
+    elif assertion_store is not None:
+        for cui in cuis:
+            for assertion in assertion_store.assertions_for_cui(cui):
+                if (
+                    assertion.family == family
+                    and assertion.subject == cui
+                    and assertion.comparison_role
+                    and assertion.modality
+                ):
+                    evidence[
+                        (
+                            assertion.comparison_role,
+                            assertion.modality,
+                            assertion.predicate,
+                            assertion.object,
+                        )
+                    ].add(
+                        (
+                            assertion.raw.subject,
+                            assertion.raw.relation,
+                            assertion.raw.object,
+                            assertion.raw.relation_attribute,
+                            assertion.source,
+                            "",
+                            "",
+                            "",
+                            "",
+                        )
+                    )
+    return evidence
+
+
+def _compact_provenance(rows: set[tuple[str, ...]]) -> str:
+    provenance = []
+    for fields in sorted(rows):
+        _subject, relation, _object, rela, source, rui, *_metadata = fields
+        identifier = f" {rui}" if rui else ""
+        provenance.append(f"{source}{identifier} {relation}/{rela or '(blank)'}")
+    return "; ".join(provenance)
+
+
 def show_raw_relation_audit(
     cache: UMLSCache,
     audit_store,
@@ -715,7 +778,8 @@ def show_contrast_evidence(
                 print("  No differing first-hop taxonomy branch contrast found.")
 
     print("\nSECONDARY HIERARCHY CONTRAST")
-    print("  Secondary/raw MTH RB/RN rows; not normalized or primary taxonomy.")
+    if not compact:
+        print("  Secondary/raw MTH RB/RN rows; not normalized or primary taxonomy.")
     if audit_store is None:
         print("  Audit sidecar unavailable.")
     elif not first_cuis or not second_cuis:
@@ -741,15 +805,15 @@ def show_contrast_evidence(
             ]
             return any(term and "retired" not in term.lower() for term in terms)
 
-        for code, rows in (
+        row_groups = [
             (first_code, first_rows - second_rows),
             (second_code, second_rows - first_rows),
-        ):
-            print(f"  {code} differing direct rows:")
-            ordered_rows = sorted(rows)
-            if compact:
+        ]
+        if compact:
+            visible_groups = []
+            for code, rows in row_groups:
                 visible_rows = []
-                for fields in ordered_rows:
+                for fields in sorted(rows):
                     subject, _relation, object_cui, *_metadata = fields
                     if not has_non_retired_term(subject) or not has_non_retired_term(
                         object_cui
@@ -757,38 +821,53 @@ def show_contrast_evidence(
                         retired_omitted[code] += 1
                     else:
                         visible_rows.append(fields)
-                ordered_rows = visible_rows
-            if not ordered_rows:
-                print("    None found.")
+                visible_groups.append((code, visible_rows))
+            if not any(rows for _code, rows in visible_groups):
+                print("  None.")
             else:
-                row_limit = 1 if compact else 20
-                for fields in ordered_rows[:row_limit]:
-                    if compact:
-                        subject, relation, object_cui, rela, source, *_metadata = fields
-                        print(
-                            f"    {describe_compact(cache, subject)} "
-                            f"--{relation}/{rela or '(blank)'}--> "
-                            f"{describe_compact(cache, object_cui)} [SAB={source}]"
+                for code, rows in visible_groups:
+                    if not rows:
+                        continue
+                    subject, relation, object_cui, rela, source, *_metadata = rows[0]
+                    print(
+                        f"  {code}: {describe_compact(cache, subject)} "
+                        f"--{relation}/{rela or '(blank)'}--> "
+                        f"{describe_compact(cache, object_cui)} [SAB={source}]"
+                    )
+                    extra = len(rows) - 1
+                    if extra:
+                        print(f"    ... {extra} additional visible row(s)")
+                if any(retired_omitted.values()):
+                    print(
+                        "  Retired-only rows omitted: "
+                        + ", ".join(
+                            f"{code}={count}"
+                            for code, count in sorted(retired_omitted.items())
+                            if count
                         )
-                    else:
+                    )
+        else:
+            for code, rows in row_groups:
+                print(f"  {code} differing direct rows:")
+                ordered_rows = sorted(rows)
+                if not ordered_rows:
+                    print("    None found.")
+                else:
+                    row_limit = 20
+                    for fields in ordered_rows[:row_limit]:
                         print(f"    {_format_raw_relation(cache, fields)}")
-                if not compact and len(ordered_rows) > row_limit:
-                    print(f"    ... {len(ordered_rows) - row_limit} additional rows")
-            if compact:
-                shown_count = min(len(ordered_rows), 1)
-                print(
-                    f"    {len(ordered_rows) - shown_count} additional visible "
-                    f"row(s); {retired_omitted[code]} retired-only row(s) omitted"
-                )
-        if compact:
-            print("  Summary only; use audit CPT_A CPT_B for full raw evidence.")
-        print("  No mutual-exclusion or absence claim is made.")
+                    if len(ordered_rows) > row_limit:
+                        print(
+                            f"    ... {len(ordered_rows) - row_limit} additional rows"
+                        )
+            print("  No mutual-exclusion or absence claim is made.")
 
     print("\nBILLING-CONSTRAINT CONTRAST")
-    print(
-        "  Operational coding evidence from normalized cannot_bill_with assertions; "
-        "not semantic incompatibility."
-    )
+    if not compact:
+        print(
+            "  Operational coding evidence from normalized cannot_bill_with assertions; "
+            "not semantic incompatibility."
+        )
     if assertion_store is None:
         print("  Normalized assertion store unavailable.")
     elif not first_cuis or not second_cuis:
@@ -814,43 +893,74 @@ def show_contrast_evidence(
 
         first_targets = billing_targets(first_cuis)
         second_targets = billing_targets(second_cuis)
-        shared = set(first_targets) & set(second_targets)
-        if shared:
-            print("  Shared targets:")
-            target_limit = 2 if compact else len(shared)
-            for target in sorted(shared)[:target_limit]:
-                sources = ", ".join(
-                    sorted(first_targets[target] | second_targets[target])
-                )
-                print(f"    {describe_compact(cache, target)} [sources={sources}]")
-            if len(shared) > target_limit:
-                print(f"    ... {len(shared) - target_limit} additional shared targets")
-        for code, targets in (
-            (first_code, set(first_targets) - set(second_targets)),
-            (second_code, set(second_targets) - set(first_targets)),
-        ):
-            print(f"  {code}-specific targets:")
-            if not targets:
-                print("    None found.")
-            target_limit = 2 if compact else len(targets)
-            for target in sorted(targets)[:target_limit]:
-                target_map = first_targets if code == first_code else second_targets
+        if compact and not first_targets and not second_targets:
+            print("  None.")
+        else:
+            shared = set(first_targets) & set(second_targets)
+            if shared:
+                print("  Shared targets:")
+                target_limit = 2 if compact else len(shared)
+                for target in sorted(shared)[:target_limit]:
+                    sources = ", ".join(
+                        sorted(first_targets[target] | second_targets[target])
+                    )
+                    print(f"    {describe_compact(cache, target)} [sources={sources}]")
+                if len(shared) > target_limit:
+                    print(
+                        f"    ... {len(shared) - target_limit} additional shared targets"
+                    )
+            for code, targets in (
+                (first_code, set(first_targets) - set(second_targets)),
+                (second_code, set(second_targets) - set(first_targets)),
+            ):
+                if compact and not targets:
+                    continue
+                print(f"  {code}-specific targets:")
+                if not targets:
+                    print("    None found.")
+                target_limit = 2 if compact else len(targets)
+                for target in sorted(targets)[:target_limit]:
+                    target_map = first_targets if code == first_code else second_targets
+                    print(
+                        f"    {describe_compact(cache, target)} "
+                        f"[sources={', '.join(sorted(target_map[target]))}]"
+                    )
+                if len(targets) > target_limit:
+                    print(f"    ... {len(targets) - target_limit} additional targets")
+            if not compact:
+                if not first_targets and not second_targets:
+                    print("  No normalized cannot_bill_with assertions found.")
                 print(
-                    f"    {describe_compact(cache, target)} "
-                    f"[sources={', '.join(sorted(target_map[target]))}]"
+                    "  Missing assertions are not evidence that billing is permitted."
                 )
-            if len(targets) > target_limit:
-                print(f"    ... {len(targets) - target_limit} additional targets")
-        if not first_targets and not second_targets:
-            print("  No normalized cannot_bill_with assertions found.")
-        print("  Missing assertions are not evidence that billing is permitted.")
+
+    compact_presentation_empty = False
+    if compact and first_cuis and second_cuis and assertion_store is not None:
+        has_terms = any(
+            "retired" not in term.lower()
+            for cui in (*first_cuis, *second_cuis)
+            for term in getattr(cache, "cui_to_terms", {}).get(cui, ())
+        )
+        has_assertions = any(
+            assertion.family == "presentation"
+            for cui in (*first_cuis, *second_cuis)
+            for assertion in assertion_store.assertions_for_cui(cui)
+        )
+        compact_presentation_empty = not has_terms and not has_assertions
 
     print("\nPRESENTATION/DESCRIPTOR CONTRAST")
-    print("  Lexical/presentation evidence only; not a semantic distinction.")
+    if compact_presentation_empty:
+        print("  None.")
+    elif not compact:
+        print("  Lexical/presentation evidence only; not a semantic distinction.")
     if not first_cuis or not second_cuis:
         print("  Cannot compare descriptors because a CPT code has no cache CUI.")
-    else:
-        for code, cuis in ((first_code, first_cuis), (second_code, second_cuis)):
+    elif not compact_presentation_empty:
+        for code, cuis in (
+            ()
+            if compact_presentation_empty
+            else ((first_code, first_cuis), (second_code, second_cuis))
+        ):
             terms = sorted(
                 {
                     (cui, term)
@@ -859,6 +969,8 @@ def show_contrast_evidence(
                     if "retired" not in term.lower()
                 }
             )
+            if compact and not terms:
+                continue
             print(f"  {code} non-retired source term variants:")
             if not terms:
                 print("    None indexed.")
@@ -923,6 +1035,8 @@ def show_contrast_evidence(
                         for target in displayed_variants
                         if "retired" not in describe_compact(cache, target).lower()
                     ]
+                if compact and not displayed_variants:
+                    continue
                 if not displayed_variants:
                     print("    None found.")
                 variant_limit = 1 if compact else 8
@@ -950,10 +1064,113 @@ def show_contrast_evidence(
                         "additional variants"
                     )
 
-    print("\nOTHER RAW-RELATION CONTRAST")
-    print(
-        "  Unclassified raw MRREL kinds (SAB/REL/RELA); uninterpreted, not normalized."
+    print("\nDIRECT ROLE MODALITY CONTRAST")
+    first_roles = _direct_policy_evidence(
+        assertion_store, audit_store, first_cuis, "procedure_role"
     )
+    second_roles = _direct_policy_evidence(
+        assertion_store, audit_store, second_cuis, "procedure_role"
+    )
+    if assertion_store is None and audit_store is None:
+        print("  Direct assertion evidence unavailable.")
+    elif not first_cuis or not second_cuis:
+        print("  Cannot compare direct assertions because a CPT code has no cache CUI.")
+    else:
+
+        def modalities_by_role(evidence):
+            found = defaultdict(lambda: defaultdict(set))
+            for (role, modality, _predicate, filler), rows in evidence.items():
+                found[(role, filler)][modality].update(rows)
+            return found
+
+        first_by_role = modalities_by_role(first_roles)
+        second_by_role = modalities_by_role(second_roles)
+        modality_contrasts = []
+        for role_filler in sorted(set(first_by_role) & set(second_by_role)):
+            role, filler = role_filler
+            for first_modality in sorted(first_by_role[role_filler]):
+                for second_modality in sorted(second_by_role[role_filler]):
+                    if first_modality != second_modality:
+                        modality_contrasts.append(
+                            (
+                                role,
+                                filler,
+                                first_modality,
+                                first_by_role[role_filler][first_modality],
+                                second_modality,
+                                second_by_role[role_filler][second_modality],
+                            )
+                        )
+
+        def positive_substances(evidence):
+            found = defaultdict(set)
+            for (role, modality, predicate, filler), rows in evidence.items():
+                if (
+                    role == "substance"
+                    and modality == "required"
+                    and predicate == "uses_substance"
+                ):
+                    found[filler].update(rows)
+            return found
+
+        first_substances = positive_substances(first_roles)
+        second_substances = positive_substances(second_roles)
+        has_evidence = bool(modality_contrasts or first_substances or second_substances)
+        if compact and not has_evidence:
+            print("  None.")
+        else:
+            if modality_contrasts:
+                print(
+                    "  Explicit source assertions only; not inferred from absence "
+                    "or exclusivity."
+                )
+                for (
+                    role,
+                    filler,
+                    first_modality,
+                    first_rows,
+                    second_modality,
+                    second_rows,
+                ) in modality_contrasts:
+                    print(
+                        f"  {first_code} explicit {role} assertion for "
+                        f"{describe_compact(cache, filler)} "
+                        f"[modality={first_modality}; "
+                        f"{_compact_provenance(first_rows)}]"
+                    )
+                    print(
+                        f"  {second_code} explicit {role} assertion for "
+                        f"{describe_compact(cache, filler)} "
+                        f"[modality={second_modality}; "
+                        f"{_compact_provenance(second_rows)}]"
+                    )
+            for code, substances, other_code in (
+                (first_code, first_substances, second_code),
+                (second_code, second_substances, first_code),
+            ):
+                if not substances:
+                    continue
+                for filler, rows in sorted(substances.items()):
+                    print(
+                        f"  {code} positive uses_substance: "
+                        f"{describe_compact(cache, filler)} "
+                        f"[{_compact_provenance(rows)}]"
+                    )
+                    if filler not in (
+                        second_substances if code == first_code else first_substances
+                    ):
+                        print(
+                            f"    {other_code}: no shown direct counterpart "
+                            "(unknown, not negative)."
+                        )
+            if not compact and not has_evidence:
+                print("  None.")
+
+    print("\nOTHER RAW-RELATION CONTRAST")
+    if not compact:
+        print(
+            "  Unclassified raw MRREL kinds (SAB/REL/RELA); uninterpreted, not normalized."
+        )
     if audit_store is None:
         print("  Audit sidecar unavailable.")
     elif not first_cuis or not second_cuis:
@@ -982,16 +1199,24 @@ def show_contrast_evidence(
         first_kinds = unclassified_kinds(first_cuis)
         second_kinds = unclassified_kinds(second_cuis)
         differing = set(first_kinds) ^ set(second_kinds)
-        if not differing:
+        if not differing and compact:
+            print("  None.")
+        elif not differing:
             print("  No differing unclassified raw kinds found.")
         for code, counts in (
-            (first_code, first_kinds),
-            (second_code, second_kinds),
+            ()
+            if compact and not differing
+            else (
+                (first_code, first_kinds),
+                (second_code, second_kinds),
+            )
         ):
             code_kinds = sorted(
                 (kind for kind in differing if kind in counts),
                 key=lambda kind: (-counts[kind], kind),
             )
+            if compact and not code_kinds:
+                continue
             print(f"  {code} differing kinds:")
             if not code_kinds:
                 print("    None found.")
@@ -1032,10 +1257,6 @@ def show_branch_associated_role_contrast_hypotheses(
         f"\nBRANCH-ASSOCIATED ROLE CONTRAST HYPOTHESES: {first_code} vs {second_code}"
     )
     if compact:
-        print(
-            "  Ranked: has_procedure_site, has_procedure_device, "
-            "has_method, then other; max 3 per predicate, 8 total."
-        )
         source_consistent_chains = False
     else:
         print(
@@ -1057,7 +1278,12 @@ def show_branch_associated_role_contrast_hypotheses(
         found = defaultdict(list)
         for cui in cuis:
             for assertion in assertion_store.assertions_for_cui(cui):
-                if assertion.family == "procedure_role" and assertion.subject == cui:
+                if (
+                    assertion.family == "procedure_role"
+                    and assertion.subject == cui
+                    and assertion.modality != "excluded"
+                    and assertion.comparison_role != "substance"
+                ):
                     found[_role_assertion_identity(assertion)].append(assertion)
         return found
 
@@ -1199,12 +1425,17 @@ def show_branch_associated_role_contrast_hypotheses(
                     )
 
     mode = "source-consistent" if source_consistent_chains else "collapsed"
+    if compact:
+        if not hypotheses:
+            print("  None.")
+            return
+        print("  Ranked role hypotheses only; max 3 per predicate, 8 total.")
     if not compact:
         print(
             f"  Candidate pairs require distinct, non-ancestor fillers and a common "
             f"procedure ancestor ({mode}; max depth {max_depth})."
         )
-    if not hypotheses:
+    if not hypotheses and not compact:
         print("  None.")
         if skipped_by_ancestry and not compact:
             print(
@@ -1599,6 +1830,8 @@ def _format_raw_role_assertion(cache: UMLSCache, assertion) -> str:
     raw_subject, raw_object = raw.subject, raw.object
     if raw.relation_attribute in {
         "has_method",
+        "has_excluded_method",
+        "uses_substance",
         "has_procedure_site",
         "has_procedure_device",
         "has_possibly_included_method",
