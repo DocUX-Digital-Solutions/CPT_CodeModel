@@ -4,7 +4,10 @@ import argparse
 from collections import defaultdict
 from pathlib import Path
 
-from ml_util.umls.graph_umls import UMLSCache
+try:
+    from ml_util.umls.graph_umls import UMLSCache
+except ImportError:  # The standalone semantic index readers do not need ml_util.
+    UMLSCache = object
 
 from UMLS.semantic_inventory import (
     INITIAL_SABS,
@@ -461,8 +464,6 @@ def show_taxonomy_comparison(
     source_consistent_chains: bool = False,
     compact: bool = False,
 ) -> None:
-    if compact:
-        source_consistent_chains = False
     first_cuis = cpt_cuis(cache, first_code)
     second_cuis = cpt_cuis(cache, second_code)
     if not first_cuis or not second_cuis:
@@ -1256,9 +1257,7 @@ def show_branch_associated_role_contrast_hypotheses(
     print(
         f"\nBRANCH-ASSOCIATED ROLE CONTRAST HYPOTHESES: {first_code} vs {second_code}"
     )
-    if compact:
-        source_consistent_chains = False
-    else:
+    if not compact:
         print(
             "  Ranked/capped hypothesis view: has_procedure_site, then "
             "has_procedure_device, then has_method, then other predicates; "
@@ -1272,6 +1271,9 @@ def show_branch_associated_role_contrast_hypotheses(
             if not cuis
         ]
         print(f"  No cache CUI for CPT {', '.join(missing)}.")
+        return
+    if assertion_store is None:
+        print("  Direct assertion sidecar unavailable.")
         return
 
     def roles(cuis: list[str]) -> dict[tuple[str, str, str], list]:
