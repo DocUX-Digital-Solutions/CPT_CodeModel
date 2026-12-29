@@ -3,6 +3,7 @@
 import csv
 import pickle
 import sqlite3
+import sys
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,8 +12,9 @@ from typing import Iterable
 
 INITIAL_SABS = frozenset({"CPT", "MEDCIN", "SNOMEDCT_US"})
 TAXONOMY_INDEX_FILE = "directed_taxonomy_v1.pkl"
-DIRECT_ASSERTION_DB_FILE = "direct_assertions_v4.sqlite"
-RAW_RELATION_AUDIT_DB_FILE = "raw_mrrel_audit_v1.sqlite"
+CANONICAL_CPT_PT_ANCHOR_FILE = "canonical_cpt_pt_anchors_v1.pkl"
+DIRECT_ASSERTION_DB_FILE = "direct_assertions_v5.sqlite"
+RAW_RELATION_AUDIT_DB_FILE = "raw_mrrel_audit_v2.sqlite"
 PRESENTATION_RELATIONS = frozenset(
     {
         "clinician_form_of",
@@ -23,6 +25,60 @@ PRESENTATION_RELATIONS = frozenset(
         "has_expanded_form",
     }
 )
+
+
+def default_mrconso_path(mrrel_path: str | Path) -> Path:
+    """Derive MRCONSO.RRF from an MRREL.RRF sibling META directory."""
+    mrrel_path = Path(mrrel_path)
+    return mrrel_path.with_name("MRCONSO.RRF")
+
+
+def build_canonical_cpt_pt_anchors(
+    mrconso_path: str | Path,
+    cache_dir: str | Path,
+) -> tuple[dict[str, tuple[str, ...]], Path]:
+    """Build CPT-code anchors from canonical SAB=CPT, TTY=PT MRCONSO atoms."""
+    anchors: dict[str, set[str]] = defaultdict(set)
+    previous_field_limit = csv.field_size_limit()
+    csv.field_size_limit(sys.maxsize)
+    try:
+        with open(mrconso_path, encoding="utf-8") as handle:
+            for row in csv.reader(handle, delimiter="|"):
+                if len(row) < 14 or row[11] != "CPT" or row[12] != "PT":
+                    continue
+                code, cui = row[13], row[0]
+                if code and cui:
+                    anchors[code].add(cui)
+    finally:
+        csv.field_size_limit(previous_field_limit)
+
+    canonical_anchors = {
+        code: tuple(sorted(cuis)) for code, cuis in sorted(anchors.items())
+    }
+    path = Path(cache_dir) / CANONICAL_CPT_PT_ANCHOR_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as output:
+        pickle.dump(canonical_anchors, output, protocol=pickle.HIGHEST_PROTOCOL)
+    return canonical_anchors, path
+
+
+def load_canonical_cpt_pt_anchors(cache_dir: str | Path) -> dict[str, tuple[str, ...]]:
+    """Load the separate canonical CPT anchor index."""
+    path = Path(cache_dir) / CANONICAL_CPT_PT_ANCHOR_FILE
+    with open(path, "rb") as handle:
+        anchors = pickle.load(handle)
+    return {code: tuple(cuis) for code, cuis in anchors.items()}
+
+
+def _canonical_cpt_anchor_cuis(cache_dir: str | Path) -> tuple[str, ...]:
+    path = Path(cache_dir) / CANONICAL_CPT_PT_ANCHOR_FILE
+    if not path.exists():
+        return ()
+    return tuple(
+        cui
+        for cuis in load_canonical_cpt_pt_anchors(cache_dir).values()
+        for cui in cuis
+    )
 
 
 @dataclass(frozen=True)
@@ -682,9 +738,12 @@ def build_raw_relation_audit_store(
     mrrel_path: str | Path,
     anchor_cuis: Iterable[str],
     cache_dir: str | Path,
+    canonical_cpt_anchor_cuis: Iterable[str] | None = None,
 ) -> tuple[RawRelationAuditStore, int]:
     """Build an audit sidecar from every MRREL row touching an anchor CUI."""
-    anchor_cuis = frozenset(anchor_cuis)
+    if canonical_cpt_anchor_cuis is None:
+        canonical_cpt_anchor_cuis = _canonical_cpt_anchor_cuis(cache_dir)
+    anchor_cuis = frozenset(anchor_cuis) | frozenset(canonical_cpt_anchor_cuis)
     path = Path(cache_dir) / RAW_RELATION_AUDIT_DB_FILE
     if path.exists():
         path.unlink()
@@ -752,9 +811,14 @@ def build_direct_assertion_store(
     valid_cuis: Iterable[str],
     cache_dir: str | Path,
     sources: Iterable[str] = INITIAL_SABS,
+    canonical_cpt_anchor_cuis: Iterable[str] | None = None,
 ) -> tuple[DirectAssertionStore, int]:
     """Build a queryable sidecar for normalized non-taxonomic assertions."""
-    valid_cuis = frozenset(valid_cuis)
+    if canonical_cpt_anchor_cuis is None:
+        canonical_cpt_anchor_cuis = _canonical_cpt_anchor_cuis(cache_dir)
+    # These remain the retrieval graph anchors plus canonical CPT anchors only;
+    # do not expand this store to all UMLS CUIs.
+    valid_cuis = frozenset(valid_cuis) | frozenset(canonical_cpt_anchor_cuis)
     path = Path(cache_dir) / DIRECT_ASSERTION_DB_FILE
     if path.exists():
         path.unlink()

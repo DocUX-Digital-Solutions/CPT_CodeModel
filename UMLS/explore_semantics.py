@@ -10,14 +10,18 @@ except ImportError:  # The standalone semantic index readers do not need ml_util
     UMLSCache = object
 
 from UMLS.semantic_inventory import (
+    CANONICAL_CPT_PT_ANCHOR_FILE,
     INITIAL_SABS,
     PRESENTATION_RELATIONS,
     RawAssertion,
     build_direct_assertion_store,
+    build_canonical_cpt_pt_anchors,
     build_directed_taxonomy_index,
     build_raw_relation_audit_store,
+    default_mrconso_path,
     derive_assertions,
     iter_direct_assertions,
+    load_canonical_cpt_pt_anchors,
     load_taxonomy_index,
     open_direct_assertion_store,
     open_raw_relation_audit_store,
@@ -134,7 +138,16 @@ def show_taxonomy(
 
 
 def cpt_cuis(cache: UMLSCache, code: str) -> list[str]:
+    canonical = getattr(cache, "canonical_cpt_pt_anchors", {})
+    if canonical.get(code):
+        return list(canonical[code])
     return sorted(cache.code_to_cui.get(code, ()))
+
+
+def cpt_anchor_source(cache: UMLSCache, code: str) -> str:
+    if getattr(cache, "canonical_cpt_pt_anchors", {}).get(code):
+        return "canonical SAB=CPT, TTY=PT"
+    return "legacy cache.code_to_cui fallback"
 
 
 def _shortest_first_hops(
@@ -483,6 +496,11 @@ def show_taxonomy_comparison(
         return
 
     roots = set(first_cuis) | set(second_cuis)
+    if compact:
+        print(
+            f"\nCPT anchor source: {first_code}={cpt_anchor_source(cache, first_code)}; "
+            f"{second_code}={cpt_anchor_source(cache, second_code)}"
+        )
     first_parent_sources = defaultdict(set)
     second_parent_sources = defaultdict(set)
     for cuis, parent_sources in (
@@ -2056,15 +2074,18 @@ def interactive_loop(
 
         if len(parts) == 2 and parts[0].lower() == "cui":
             anchor_cuis = [parts[1]]
+            anchor_source = None
         else:
-            anchor_cuis = sorted(cache.code_to_cui.get(command, ()))
+            anchor_cuis = cpt_cuis(cache, command)
+            anchor_source = cpt_anchor_source(cache, command)
         if not anchor_cuis:
             print(f"No cache CUI for '{command}'.")
             continue
 
         print("ANCHORS")
         for cui in anchor_cuis:
-            print(f"  {describe(cache, cui)}")
+            source_note = f" [{anchor_source}]" if anchor_source else ""
+            print(f"  {describe(cache, cui)}{source_note}")
         show_direct_assertions(cache, assertion_store, anchor_cuis)
         show_taxonomy(
             cache,
@@ -2091,8 +2112,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--mrrel_path",
+        "--mrrel-path",
         default="/Users/stevenfincke/PycharmProjects/CPT_CodeModel/"
         "UMLS/2026AA/META/MRREL.RRF",
+    )
+    parser.add_argument(
+        "--mrconso-path",
+        "--mrconso_path",
+        help="Path to MRCONSO.RRF (defaults to the MRREL sibling).",
     )
     parser.add_argument(
         "--sources",
@@ -2116,6 +2143,12 @@ def main() -> None:
         "--build_raw_relation_audit_index",
         action="store_true",
         help="Build the unfiltered raw MRREL audit sidecar before exploring.",
+    )
+    parser.add_argument(
+        "--build-canonical-cpt-anchor-index",
+        "--build_canonical_cpt_anchor_index",
+        action="store_true",
+        help="Build the canonical SAB=CPT, TTY=PT CPT anchor sidecar.",
     )
     parser.add_argument("--ancestors", action="store_true")
     parser.add_argument("--siblings", action="store_true")
@@ -2143,6 +2176,33 @@ def main() -> None:
 
     cache = UMLSCache.load(args.umls_cache_dir)
     sources = frozenset(args.sources.split(","))
+    mrconso_path = args.mrconso_path or default_mrconso_path(args.mrrel_path)
+    canonical_anchor_path = Path(args.umls_cache_dir) / CANONICAL_CPT_PT_ANCHOR_FILE
+    if args.build_canonical_cpt_anchor_index:
+        canonical_cpt_anchors, index_path = build_canonical_cpt_pt_anchors(
+            mrconso_path, args.umls_cache_dir
+        )
+        print(
+            f"Built canonical CPT PT anchor index: {len(canonical_cpt_anchors):,} "
+            f"codes at {index_path}"
+        )
+    elif canonical_anchor_path.exists():
+        canonical_cpt_anchors = load_canonical_cpt_pt_anchors(args.umls_cache_dir)
+    else:
+        canonical_cpt_anchors = {}
+    # Assertion and raw-audit builds include canonical CPT CUIs even when those
+    # CUIs are absent from the retrieval graph/cache anchor set.
+    if (
+        args.build_assertion_index or args.build_raw_relation_audit_index
+    ) and not canonical_cpt_anchors:
+        canonical_cpt_anchors, index_path = build_canonical_cpt_pt_anchors(
+            mrconso_path, args.umls_cache_dir
+        )
+        print(
+            f"Built canonical CPT PT anchor index: {len(canonical_cpt_anchors):,} "
+            f"codes at {index_path}"
+        )
+    cache.canonical_cpt_pt_anchors = canonical_cpt_anchors
     taxonomy_index = None
     if args.build_taxonomy_index:
         taxonomy_index = build_directed_taxonomy_index(
@@ -2165,6 +2225,7 @@ def main() -> None:
             cache.graph_holder._node_names.member_list,
             args.umls_cache_dir,
             sources,
+            (cui for cuis in canonical_cpt_anchors.values() for cui in cuis),
         )
         print(
             f"Built direct assertion index: {assertion_count:,} assertions "
@@ -2182,6 +2243,7 @@ def main() -> None:
             args.mrrel_path,
             (cui for cuis in cache.code_to_cui.values() for cui in cuis),
             args.umls_cache_dir,
+            (cui for cuis in canonical_cpt_anchors.values() for cui in cuis),
         )
         print(
             f"Built raw relation audit index: {audit_count:,} rows "
@@ -2217,9 +2279,7 @@ def main() -> None:
         assertion_store.close()
     if audit_store is not None:
         audit_store.close()
-    anchor_cuis = (
-        sorted(cache.code_to_cui.get(args.cpt, ())) if args.cpt else [args.cui]
-    )
+    anchor_cuis = cpt_cuis(cache, args.cpt) if args.cpt else [args.cui]
     if not anchor_cuis:
         raise ValueError(f"No cache CUI for CPT {args.cpt}.")
 
@@ -2248,7 +2308,8 @@ def main() -> None:
 
     print("ANCHORS")
     for cui in anchor_cuis:
-        print(f"  {describe(cache, cui)}")
+        label = f" [{cpt_anchor_source(cache, args.cpt)}]" if args.cpt else ""
+        print(f"  {describe(cache, cui)}{label}")
 
     by_family = defaultdict(list)
     for assertion in derived.values():
