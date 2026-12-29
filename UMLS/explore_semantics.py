@@ -1104,6 +1104,84 @@ def show_contrast_evidence(
 
         first_by_role = modalities_by_role(first_roles)
         second_by_role = modalities_by_role(second_roles)
+
+        # Keep different direct fillers visible separately from modality
+        # contrasts.  An unmatched filler is evidence only for the code that
+        # asserts it; it must never be rendered as an absence or exclusion on
+        # the other code.
+        def render_direct_role_contrast():
+            roles = sorted(
+                {role for role, _filler in first_by_role}
+                | {role for role, _filler in second_by_role},
+                key=lambda role: (
+                    {
+                        "procedure_site": 0,
+                        "procedure_device": 1,
+                        "method": 2,
+                        "substance": 3,
+                    }.get(role, 99),
+                    role,
+                ),
+            )
+            contrasts = []
+            for role in roles:
+                first_fillers = {
+                    filler
+                    for candidate_role, filler in first_by_role
+                    if candidate_role == role
+                }
+                second_fillers = {
+                    filler
+                    for candidate_role, filler in second_by_role
+                    if candidate_role == role
+                }
+                if first_fillers - second_fillers or second_fillers - first_fillers:
+                    contrasts.append(
+                        (
+                            role,
+                            first_fillers - second_fillers,
+                            second_fillers - first_fillers,
+                        )
+                    )
+
+            print("\nDIRECT ROLE CONTRAST")
+            if not contrasts:
+                print("  None.")
+                return
+            print(
+                "  Distinct explicit source assertions only. An unshown "
+                "counterpart is unknown, not negative or exclusive."
+            )
+            for role, first_fillers, second_fillers in contrasts:
+                # Site assertions can include broad context plus a specific
+                # anatomy. Retain enough compact rows that a specific site
+                # is not hidden by broad context; no anatomy is inferred.
+                filler_limit = (
+                    5 if compact and role == "procedure_site" else (3 if compact else 8)
+                )
+                print(f"  {role.replace('_', ' ').capitalize()}")
+                for code, fillers, role_map in (
+                    (first_code, first_fillers, first_by_role),
+                    (second_code, second_fillers, second_by_role),
+                ):
+                    if not fillers:
+                        continue
+                    print(f"    {code}:")
+                    for filler in sorted(fillers)[:filler_limit]:
+                        modalities = role_map[(role, filler)]
+                        provenance = "; ".join(
+                            f"{modality}: {_compact_provenance(rows)}"
+                            for modality, rows in sorted(modalities.items())
+                        )
+                        print(f"      {describe_compact(cache, filler)} [{provenance}]")
+                    if len(fillers) > filler_limit:
+                        print(
+                            f"      ... {len(fillers) - filler_limit} additional "
+                            "distinct assertion(s)"
+                        )
+
+        render_direct_role_contrast()
+
         modality_contrasts = []
         for role_filler in sorted(set(first_by_role) & set(second_by_role)):
             role, filler = role_filler
