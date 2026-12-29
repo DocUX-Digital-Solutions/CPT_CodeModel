@@ -24,7 +24,9 @@ if str(_REPO_ROOT) not in sys.path:
 
 from UMLS import explore_semantics
 from UMLS.semantic_inventory import (
+    CANONICAL_CPT_PT_ANCHOR_FILE,
     TAXONOMY_INDEX_FILE,
+    load_canonical_cpt_pt_anchors,
     load_taxonomy_index,
     open_direct_assertion_store,
     open_raw_relation_audit_store,
@@ -94,6 +96,25 @@ def _parse_args(argv=None):
     threshold_group.add_argument("--similarity-quantile", type=float)
     parser.add_argument("--sample-size", type=int, default=100)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--sampling-strategy",
+        choices=("random", "score-stratified"),
+        default="random",
+        help=(
+            "Candidate selection method. 'random' preserves the existing "
+            "uniform threshold-passing sample; 'score-stratified' balances "
+            "the sample across threshold-conditioned cosine quartiles."
+        ),
+    )
+    parser.add_argument(
+        "--review-jsonl-file",
+        type=Path,
+        help=(
+            "Optional JSONL review corpus. The normal text output is unchanged; "
+            "each record retains pair metadata, canonical anchors, descriptions, "
+            "and the compact raw-provenance-backed evidence text."
+        ),
+    )
     parser.add_argument("--max-ancestor-scan-hops", type=int, default=6)
     parser.add_argument("--source-consistent-chains", action="store_true")
     parser.add_argument(
@@ -189,15 +210,17 @@ def _eligible_code_rows(labels, regex, cache):
     rows_by_code = {}
     for row_index, raw_code in enumerate(labels):
         code = str(raw_code)
-        if regex.fullmatch(code) is None or not cache.code_to_cui.get(code):
+        if regex.fullmatch(code) is None or not explore_semantics.cpt_cuis(cache, code):
             continue
         rows_by_code.setdefault(code, []).append(row_index)
-    # Pair tie-breaking follows UMLSCache.code_to_cui's stable dictionary order.
+    # Preserve historic cache dictionary order for existing codes, then append
+    # canonical-anchor-only codes deterministically.
     codes = [
         str(code)
         for code, cuis in cache.code_to_cui.items()
         if cuis and str(code) in rows_by_code and regex.fullmatch(str(code))
     ]
+    codes.extend(sorted(set(rows_by_code) - set(codes)))
     return codes, [np.asarray(rows_by_code[code], dtype=np.int64) for code in codes]
 
 
@@ -307,6 +330,92 @@ def _count_candidates(score_table, threshold, chunk_size=1_000_000):
     return total
 
 
+def _stratified_sample_candidate_indices(
+    score_table, threshold, sample_size, rng, chunk_size=1_000_000
+):
+    """Sample threshold-passing pairs evenly across their score quartiles."""
+    candidate_histogram = np.zeros(1 << 16, dtype=np.int64)
+    candidate_count = 0
+    for start in range(0, score_table.size, chunk_size):
+        chunk = np.asarray(score_table[start : start + chunk_size])
+        passing = chunk[np.isfinite(chunk) & (chunk >= threshold)]
+        if passing.size:
+            candidate_histogram += np.bincount(
+                _ordered_float16_bits(passing), minlength=1 << 16
+            )
+            candidate_count += int(passing.size)
+
+    if candidate_count == 0:
+        return [], {
+            "boundaries": [],
+            "candidate_counts": [0, 0, 0, 0],
+            "requested_quotas": [0, 0, 0, 0],
+            "emitted_quotas": [0, 0, 0, 0],
+        }
+
+    boundaries = [
+        _histogram_quantile(candidate_histogram, candidate_count, quantile)
+        for quantile in (0.25, 0.5, 0.75)
+    ]
+    stratum_counts = [0, 0, 0, 0]
+    for start in range(0, score_table.size, chunk_size):
+        chunk = np.asarray(score_table[start : start + chunk_size])
+        passing = chunk[np.isfinite(chunk) & (chunk >= threshold)]
+        if passing.size:
+            bins = np.searchsorted(boundaries, passing, side="left")
+            stratum_counts = (
+                np.asarray(stratum_counts, dtype=np.int64)
+                + np.bincount(bins, minlength=4)
+            ).tolist()
+
+    target_size = min(sample_size, candidate_count)
+    base, extra = divmod(target_size, 4)
+    requested_quotas = [base + (index < extra) for index in range(4)]
+    emitted_quotas = [
+        min(requested_quotas[index], stratum_counts[index]) for index in range(4)
+    ]
+    remaining = target_size - sum(emitted_quotas)
+    # Empty/tied quantile bins can leave capacity unused. Redistribute to the
+    # currently least-served nonempty strata, respecting their available counts.
+    while remaining:
+        available = [
+            index for index in range(4) if emitted_quotas[index] < stratum_counts[index]
+        ]
+        if not available:
+            break
+        index = min(available, key=lambda item: (emitted_quotas[item], item))
+        emitted_quotas[index] += 1
+        remaining -= 1
+
+    reservoirs = [[] for _ in range(4)]
+    seen = [0, 0, 0, 0]
+    for start in range(0, score_table.size, chunk_size):
+        chunk = np.asarray(score_table[start : start + chunk_size])
+        local_indices = np.flatnonzero(np.isfinite(chunk) & (chunk >= threshold))
+        if not local_indices.size:
+            continue
+        bins = np.searchsorted(boundaries, chunk[local_indices], side="left")
+        for local_index, band in zip(local_indices, bins):
+            band = int(band)
+            quota = emitted_quotas[band]
+            if not quota:
+                continue
+            seen[band] += 1
+            if len(reservoirs[band]) < quota:
+                reservoirs[band].append(start + int(local_index))
+            else:
+                replacement = int(rng.integers(0, seen[band]))
+                if replacement < quota:
+                    reservoirs[band][replacement] = start + int(local_index)
+
+    return [index for reservoir in reservoirs for index in reservoir], {
+        "boundaries": boundaries,
+        "candidate_counts": [int(value) for value in stratum_counts],
+        "requested_quotas": [int(value) for value in requested_quotas],
+        "emitted_quotas": [int(value) for value in emitted_quotas],
+    }
+
+
 def _sample_candidate_indices(
     score_table, threshold, sample_size, candidate_count, rng, chunk_size=1_000_000
 ):
@@ -334,6 +443,145 @@ def _sample_candidate_indices(
         if candidate_rank >= selected_ranks[-1] + 1:
             break
     return selected
+
+
+def _load_canonical_anchors(cache, cache_dir):
+    """Attach canonical anchors when available, retaining legacy fallback."""
+    path = cache_dir / CANONICAL_CPT_PT_ANCHOR_FILE
+    try:
+        loader = getattr(explore_semantics, "load_canonical_cpt_anchor_index", None)
+        anchors = (
+            loader(cache_dir)
+            if loader is not None
+            else load_canonical_cpt_pt_anchors(cache_dir)
+        )
+        cache.canonical_cpt_pt_anchors = anchors
+        return {
+            "available": True,
+            "status": "loaded",
+            "path": str(path.resolve()),
+            "code_count": len(anchors),
+        }
+    except FileNotFoundError:
+        cache.canonical_cpt_pt_anchors = {}
+        return {
+            "available": False,
+            "status": "missing",
+            "path": str(path.resolve()),
+            "code_count": 0,
+        }
+    except Exception as error:
+        cache.canonical_cpt_pt_anchors = {}
+        return {
+            "available": False,
+            "status": f"error: {type(error).__name__}: {error}",
+            "path": str(path.resolve()),
+            "code_count": 0,
+        }
+
+
+def _code_artifact_descriptions(rows, descriptions):
+    """Deduplicate artifact descriptions without normalizing their text."""
+    found = []
+    seen = set()
+    for row in rows:
+        value = descriptions[int(row)]
+        marker = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        if marker not in seen:
+            seen.add(marker)
+            found.append(value)
+    return found
+
+
+def _first_hop_parent_evidence(taxonomy_index, cache, cuis):
+    evidence = []
+    for cui in cuis:
+        for link in taxonomy_index.parents(cui):
+            evidence.append(
+                {
+                    "anchor_cui": cui,
+                    "parent_cui": link.parent,
+                    "parent_description": explore_semantics.describe_compact(
+                        cache, link.parent
+                    ),
+                    "source": link.source,
+                    "confidence": link.confidence,
+                    "relation": link.relation,
+                    "relation_attribute": link.relation_attribute,
+                }
+            )
+    evidence.sort(
+        key=lambda item: (
+            item["anchor_cui"],
+            item["parent_cui"],
+            item["source"],
+            item["relation"],
+            item["relation_attribute"],
+        )
+    )
+    return evidence
+
+
+def _direct_role_records(assertion_store, audit_store, cache, cuis):
+    evidence = explore_semantics._direct_policy_evidence(
+        assertion_store, audit_store, cuis, "procedure_role"
+    )
+    records = []
+    for (role, modality, predicate, filler), raw_rows in sorted(evidence.items()):
+        provenance = []
+        for fields in sorted(raw_rows):
+            provenance.append(
+                {
+                    "source": fields[4],
+                    "relation": fields[1],
+                    "relation_attribute": fields[3],
+                    "RUI": fields[5],
+                    "raw_fields": list(fields),
+                }
+            )
+        records.append(
+            {
+                "role": role,
+                "modality": modality,
+                "predicate": predicate,
+                "filler_cui": filler,
+                "filler_description": explore_semantics.describe_compact(cache, filler),
+                "provenance": provenance,
+            }
+        )
+    return records
+
+
+def _selection_tags(
+    nca_result, first_parents, second_parents, first_roles, second_roles, band
+):
+    tags = [f"score_band:{band}"]
+    if nca_result is not None:
+        tags.append("has_common_nca")
+    first_parent_ids = {item["parent_cui"] for item in first_parents}
+    second_parent_ids = {item["parent_cui"] for item in second_parents}
+    if any(left != right for left in first_parent_ids for right in second_parent_ids):
+        tags.append("different_first_hop_parent")
+
+    first_fillers = {}
+    second_fillers = {}
+    first_modalities = {}
+    second_modalities = {}
+    for records, fillers, modalities in (
+        (first_roles, first_fillers, first_modalities),
+        (second_roles, second_fillers, second_modalities),
+    ):
+        for item in records:
+            role, filler = item["role"], item["filler_cui"]
+            fillers.setdefault(role, set()).add(filler)
+            modalities.setdefault((role, filler), set()).add(item["modality"])
+    for role in sorted(set(first_fillers) | set(second_fillers)):
+        if first_fillers.get(role, set()) != second_fillers.get(role, set()):
+            tags.append(f"distinct_direct_role:{role}")
+    for role, filler in sorted(set(first_modalities) & set(second_modalities)):
+        if first_modalities[(role, filler)] != second_modalities[(role, filler)]:
+            tags.append(f"modality_contrast:{role}")
+    return tags
 
 
 def _decode_pair_index(index, code_count):
@@ -472,6 +720,7 @@ def _main():
         args.embedding_dir
     )
     cache = _load_cache_view(args.umls_cache_dir)
+    anchor_status = _load_canonical_anchors(cache, args.umls_cache_dir)
     cache_cpt_codes = {
         str(code)
         for code, cuis in cache.code_to_cui.items()
@@ -495,6 +744,12 @@ def _main():
         if output_path == "-"
         else Path(output_path).open("w", encoding="utf-8")
     )
+    review_handle = (
+        args.review_jsonl_file.open("w", encoding="utf-8")
+        if args.review_jsonl_file is not None
+        else None
+    )
+    taxonomy_index = assertion_store = audit_store = None
     try:
         with tempfile.TemporaryDirectory(prefix="cpt-cosine-") as scratch_dir:
             score_path = Path(scratch_dir) / "pair_maxima.float16"
@@ -525,17 +780,44 @@ def _main():
                 if calibration_only
                 else _count_candidates(score_table, chosen_threshold)
             )
-            sample_indices = (
-                []
-                if calibration_only
-                else _sample_candidate_indices(
+            score_strata = None
+            if calibration_only:
+                sample_indices = []
+            elif args.sampling_strategy == "score-stratified":
+                sample_indices, score_strata = _stratified_sample_candidate_indices(
+                    score_table,
+                    chosen_threshold,
+                    args.sample_size,
+                    seed_generator,
+                )
+            else:
+                # The default selection path intentionally remains the original
+                # seeded candidate-rank sampling implementation.
+                sample_indices = _sample_candidate_indices(
                     score_table,
                     chosen_threshold,
                     args.sample_size,
                     candidate_count,
                     seed_generator,
                 )
-            )
+                _, score_strata = _stratified_sample_candidate_indices(
+                    score_table,
+                    chosen_threshold,
+                    0,
+                    np.random.default_rng(args.seed),
+                )
+                random_band_counts = [0, 0, 0, 0]
+                for pair_id in sample_indices:
+                    band = int(
+                        np.searchsorted(
+                            score_strata["boundaries"],
+                            float(score_table[pair_id]),
+                            side="left",
+                        )
+                    )
+                    random_band_counts[band] += 1
+                score_strata["requested_quotas"] = None
+                score_strata["emitted_quotas"] = random_band_counts
 
             if not calibration_only:
                 taxonomy_path = args.umls_cache_dir / TAXONOMY_INDEX_FILE
@@ -577,6 +859,37 @@ def _main():
                     "eligible_code_count": code_count,
                     "eligible_candidate_pair_count": possible_pairs,
                     "threshold_candidate_pair_count": candidate_count,
+                    "sampling_strategy": args.sampling_strategy,
+                    "score_strata": (
+                        {
+                            "boundaries_q25_q50_q75": score_strata["boundaries"],
+                            "candidate_counts": score_strata["candidate_counts"],
+                            "requested_quotas": score_strata["requested_quotas"],
+                            "emitted_quotas": score_strata["emitted_quotas"],
+                            "strata": [
+                                {
+                                    "score_band": (
+                                        f"Q{index * 25}-Q{(index + 1) * 25}"
+                                    ),
+                                    "candidate_count": score_strata["candidate_counts"][
+                                        index
+                                    ],
+                                    "requested_quota": (
+                                        score_strata["requested_quotas"][index]
+                                        if score_strata["requested_quotas"] is not None
+                                        else None
+                                    ),
+                                    "emitted_quota": score_strata["emitted_quotas"][
+                                        index
+                                    ],
+                                }
+                                for index in range(4)
+                            ],
+                        }
+                        if score_strata is not None
+                        else None
+                    ),
+                    "canonical_anchor_sidecar": anchor_status,
                     "sample_size_requested": args.sample_size,
                     "sample_size_emitted": len(sample_indices),
                     "seed": args.seed,
@@ -600,6 +913,15 @@ def _main():
                     "# CPT_SIM_BATCH|" + json.dumps(header, sort_keys=True),
                     file=output_handle,
                 )
+                if review_handle is not None:
+                    review_handle.write(
+                        json.dumps(
+                            {"record_type": "batch", **header},
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        )
+                        + "\n"
+                    )
                 if calibration_only:
                     print(
                         "# calibration-only: provide --min-similarity or "
@@ -619,6 +941,7 @@ def _main():
                 for cui in cuis:
                     cache_cui_to_cpt_codes.setdefault(cui, set()).add(code)
             ic_population = len(cache_cpt_codes)
+            rows_for_code = dict(zip(codes, rows_by_code))
             descendant_count_cache = {}
 
             def descendant_cpt_count(ancestor):
@@ -641,6 +964,9 @@ def _main():
                 return descendant_count_cache[ancestor]
 
             decoded_pairs = []
+            stratum_boundaries = (
+                score_strata["boundaries"] if score_strata is not None else []
+            )
             for pair_id in sample_indices:
                 first_id, second_id = _decode_pair_index(pair_id, code_count)
                 first_code, second_code = sorted((codes[first_id], codes[second_id]))
@@ -655,6 +981,9 @@ def _main():
                         pair_id,
                         cosine,
                         prefix_length,
+                        int(np.searchsorted(stratum_boundaries, cosine, side="left"))
+                        if stratum_boundaries
+                        else None,
                     )
                 )
             decoded_pairs.sort()
@@ -667,6 +996,7 @@ def _main():
                 _pair_id_value,
                 cosine,
                 prefix_length,
+                score_band_index,
             ) in decoded_pairs:
                 first_cuis = explore_semantics.cpt_cuis(cache, first_code)
                 second_cuis = explore_semantics.cpt_cuis(cache, second_code)
@@ -724,25 +1054,123 @@ def _main():
                         f"# NCA_DESCRIPTION={explore_semantics.describe_compact(cache, nca)}",
                         file=output_handle,
                     )
-                print(
-                    _compact_pair_output(
-                        cache,
-                        taxonomy_index,
-                        assertion_store,
-                        audit_store,
-                        first_code,
-                        second_code,
-                        args.max_ancestor_scan_hops,
-                        args.source_consistent_chains,
-                    ),
-                    end="",
-                    file=output_handle,
+                compact_text = _compact_pair_output(
+                    cache,
+                    taxonomy_index,
+                    assertion_store,
+                    audit_store,
+                    first_code,
+                    second_code,
+                    args.max_ancestor_scan_hops,
+                    args.source_consistent_chains,
                 )
-            if assertion_store is not None:
-                assertion_store.close()
-            if audit_store is not None:
-                audit_store.close()
+                print(compact_text, end="", file=output_handle)
+                if review_handle is not None:
+                    first_parents = _first_hop_parent_evidence(
+                        taxonomy_index, cache, first_cuis
+                    )
+                    second_parents = _first_hop_parent_evidence(
+                        taxonomy_index, cache, second_cuis
+                    )
+                    first_roles = _direct_role_records(
+                        assertion_store, audit_store, cache, first_cuis
+                    )
+                    second_roles = _direct_role_records(
+                        assertion_store, audit_store, cache, second_cuis
+                    )
+                    band_name = (
+                        f"Q{score_band_index * 25}-Q{(score_band_index + 1) * 25}"
+                        if score_band_index is not None
+                        else "unavailable"
+                    )
+                    pair_record = {
+                        "record_type": "pair",
+                        "pair": [first_code, second_code],
+                        "code_a": first_code,
+                        "code_b": second_code,
+                        "cosine": cosine,
+                        "code_prefix": prefix_length,
+                        "score_stratum": band_name,
+                        "score_band": band_name,
+                        "selection_tags": _selection_tags(
+                            nca_result,
+                            first_parents,
+                            second_parents,
+                            first_roles,
+                            second_roles,
+                            band_name,
+                        ),
+                        "descriptions": {
+                            first_code: _code_artifact_descriptions(
+                                rows_for_code[first_code], descriptions
+                            ),
+                            second_code: _code_artifact_descriptions(
+                                rows_for_code[second_code], descriptions
+                            ),
+                        },
+                        "anchors": {
+                            first_code: {
+                                "source": explore_semantics.cpt_anchor_source(
+                                    cache, first_code
+                                ),
+                                "cuis": list(first_cuis),
+                            },
+                            second_code: {
+                                "source": explore_semantics.cpt_anchor_source(
+                                    cache, second_code
+                                ),
+                                "cuis": list(second_cuis),
+                            },
+                        },
+                        "nca": {
+                            "cui": nca if nca_result is not None else None,
+                            "description": (
+                                explore_semantics.describe_compact(cache, nca)
+                                if nca_result is not None
+                                else None
+                            ),
+                            "max_hops": max_hops if nca_result is not None else None,
+                            "total_hops": total_hops
+                            if nca_result is not None
+                            else None,
+                            "hops_by_code": (
+                                {
+                                    first_code: first_hops,
+                                    second_code: second_hops,
+                                }
+                                if nca_result is not None
+                                else None
+                            ),
+                            "child_degree": (
+                                child_degree if nca_result is not None else None
+                            ),
+                            "cpt_descendants": (
+                                descendants if nca_result is not None else None
+                            ),
+                            "ic": ic if isinstance(ic, float) else None,
+                            "flags": flags,
+                        },
+                        "first_hop_parents": {
+                            first_code: first_parents,
+                            second_code: second_parents,
+                        },
+                        "direct_procedure_roles": {
+                            first_code: first_roles,
+                            second_code: second_roles,
+                        },
+                        "compact_comparison_evidence": compact_text,
+                    }
+                    review_handle.write(
+                        json.dumps(pair_record, ensure_ascii=False, sort_keys=True)
+                        + "\n"
+                    )
     finally:
+        if assertion_store is not None:
+            assertion_store.close()
+        if audit_store is not None:
+            audit_store.close()
+        if review_handle is not None:
+            review_handle.close()
         if output_handle is not sys.stdout:
             output_handle.close()
     return 0
